@@ -114,6 +114,28 @@ app.register(mercuriusAuth, {
 app.listen({ port: 3000 })
 ```
 
+## Interfaces
+
+The auth directive can also be used on an interface type or on an interface field, as long as the directive definition includes the `INTERFACE` location. GraphQL always resolves a field on the concrete object type, so the policy is applied to the matching fields of every object type that implements the interface. A directive on an interface type protects the fields declared by the interface; fields declared only by an implementation are not affected. The `info.parentType` received by `applyPolicy` is the implementing object type.
+
+```graphql
+directive @auth(
+  requires: Role = ADMIN,
+) on OBJECT | INTERFACE | FIELD_DEFINITION
+
+interface Account {
+  id: ID!
+  email: String @auth(requires: ADMIN)
+}
+
+type User implements Account {
+  id: ID!
+  email: String
+}
+```
+
+The same applies to interfaces in [external policy mode](external-policy.md).
+
 ## Multiple Directives
 
 You can use multiple auth directives by registering the `mercurius-auth` plugin multiple times.
