@@ -1,12 +1,12 @@
 'use strict'
 
 const Fastify = require('fastify')
-const mercurius = require('mercurius')
+const mercuriusGateway = require('@mercuriusjs/gateway')
 const mercuriusAuth = require('..')
 
 const app = Fastify()
 
-app.register(mercurius, {
+app.register(mercuriusGateway, {
   gateway: {
     services: [{
       name: 'user',

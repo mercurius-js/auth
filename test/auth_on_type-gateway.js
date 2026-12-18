@@ -340,7 +340,7 @@ test('gateway - should protect the schema, user object protected', async (t) => 
         ],
         path: [
           '_entities',
-          '0'
+          0
         ]
       },
       {
@@ -353,7 +353,7 @@ test('gateway - should protect the schema, user object protected', async (t) => 
         ],
         path: [
           '_entities',
-          '1'
+          1
         ]
       }
     ]

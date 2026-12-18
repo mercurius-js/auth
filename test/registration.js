@@ -3,7 +3,6 @@
 const { describe, test } = require('node:test')
 const Fastify = require('fastify')
 const mercurius = require('mercurius')
-const { AssertionError } = require('assert')
 const mercuriusAuth = require('..')
 const { MER_AUTH_ERR_INVALID_OPTS } = require('../lib/errors')
 
@@ -28,20 +27,9 @@ test('registration - should error if mercurius is not loaded', async (t) => {
   const app = Fastify()
   t.after(() => app.close())
 
-  try {
-    await app.register(mercuriusAuth, {})
-  } catch (error) {
-    t.assert.deepStrictEqual(
-      error,
-      new AssertionError({
-        message:
-          "The dependency 'mercurius' of plugin 'mercurius-auth' is not registered",
-        actual: false,
-        expected: true,
-        operator: '=='
-      })
-    )
-  }
+  await t.assert.rejects(async () => app.register(mercuriusAuth, {}), {
+    message: "The dependency 'mercurius' of plugin 'mercurius-auth' is not registered"
+  })
 })
 
 test('registration - should error if authContext not a function', async (t) => {

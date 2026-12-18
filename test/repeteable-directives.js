@@ -213,8 +213,8 @@ test('repeteable directives - should protect the schema and error accordingly', 
     },
     errors: [
       { message: 'Failed auth policy check on adminMessages', locations: [{ line: 6, column: 5 }], path: ['adminMessages'] },
-      { message: 'Failed auth policy check on notes', locations: [{ line: 4, column: 7 }], path: ['messages', '0', 'notes'] },
-      { message: 'Failed auth policy check on notes', locations: [{ line: 4, column: 7 }], path: ['messages', '1', 'notes'] }
+      { message: 'Failed auth policy check on notes', locations: [{ line: 4, column: 7 }], path: ['messages', 0, 'notes'] },
+      { message: 'Failed auth policy check on notes', locations: [{ line: 4, column: 7 }], path: ['messages', 1, 'notes'] }
     ]
   })
 })

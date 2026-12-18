@@ -215,8 +215,8 @@ test('basic - should protect the schema and error accordingly', async (t) => {
       { message: 'Failed auth policy check on add', locations: [{ line: 2, column: 3 }], path: ['four'] },
       { message: 'Failed auth policy check on add', locations: [{ line: 3, column: 3 }], path: ['six'] },
       { message: 'Failed auth policy check on adminMessages', locations: [{ line: 10, column: 3 }], path: ['adminMessages'] },
-      { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 5 }], path: ['messages', '0', 'private'] },
-      { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 5 }], path: ['messages', '1', 'private'] }
+      { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 5 }], path: ['messages', 0, 'private'] },
+      { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 5 }], path: ['messages', 1, 'private'] }
     ]
   })
 })
@@ -404,10 +404,10 @@ test('basic - should handle when no fields within a type are allowed', async (t)
     errors: [
       { message: 'Failed auth policy check on add', locations: [{ line: 2, column: 3 }], path: ['four'] },
       { message: 'Failed auth policy check on add', locations: [{ line: 3, column: 3 }], path: ['six'] },
-      { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 5 }], path: ['messages', '0', 'title'] },
-      { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 5 }], path: ['messages', '0', 'private'] },
-      { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 5 }], path: ['messages', '1', 'title'] },
-      { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 5 }], path: ['messages', '1', 'private'] }
+      { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 5 }], path: ['messages', 0, 'title'] },
+      { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 5 }], path: ['messages', 0, 'private'] },
+      { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 5 }], path: ['messages', 1, 'title'] },
+      { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 5 }], path: ['messages', 1, 'private'] }
     ]
   })
 })
@@ -481,8 +481,8 @@ test('basic - should handle custom errors thrown in applyPolicy', async (t) => {
       { message: 'custom auth error on add', locations: [{ line: 2, column: 3 }], path: ['four'] },
       { message: 'custom auth error on add', locations: [{ line: 3, column: 3 }], path: ['six'] },
       { message: 'custom auth error on adminMessages', locations: [{ line: 10, column: 3 }], path: ['adminMessages'] },
-      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', '0', 'private'] },
-      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', '1', 'private'] }
+      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', 0, 'private'] },
+      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', 1, 'private'] }
     ]
   })
 })
@@ -556,8 +556,8 @@ test('basic - should handle custom errors returned in applyPolicy', async (t) =>
       { message: 'custom auth error on add', locations: [{ line: 2, column: 3 }], path: ['four'] },
       { message: 'custom auth error on add', locations: [{ line: 3, column: 3 }], path: ['six'] },
       { message: 'custom auth error on adminMessages', locations: [{ line: 10, column: 3 }], path: ['adminMessages'] },
-      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', '0', 'private'] },
-      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', '1', 'private'] }
+      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', 0, 'private'] },
+      { message: 'custom auth error on private', locations: [{ line: 8, column: 5 }], path: ['messages', 1, 'private'] }
     ]
   })
 })
@@ -1149,7 +1149,7 @@ test('basic - should work at type level, entity query', async (t) => {
         ],
         path: [
           '_entities',
-          '0'
+          0
         ]
       }
     ]
