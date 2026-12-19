@@ -229,8 +229,8 @@ describe('external policy', () => {
         { message: 'Failed auth policy check on add', locations: [{ line: 2, column: 7 }], path: ['four'] },
         { message: 'Failed auth policy check on add', locations: [{ line: 3, column: 7 }], path: ['six'] },
         { message: 'Failed auth policy check on adminMessages', locations: [{ line: 10, column: 7 }], path: ['adminMessages'] },
-        { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 9 }], path: ['messages', '0', 'private'] },
-        { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 9 }], path: ['messages', '1', 'private'] }
+        { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 9 }], path: ['messages', 0, 'private'] },
+        { message: 'Failed auth policy check on private', locations: [{ line: 8, column: 9 }], path: ['messages', 1, 'private'] }
       ]
     })
   })
@@ -338,10 +338,10 @@ describe('external policy', () => {
       errors: [
         { message: 'Failed auth policy check on add', locations: [{ line: 2, column: 7 }], path: ['four'] },
         { message: 'Failed auth policy check on add', locations: [{ line: 3, column: 7 }], path: ['six'] },
-        { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 9 }], path: ['messages', '0', 'title'] },
-        { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 9 }], path: ['messages', '0', 'private'] },
-        { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 9 }], path: ['messages', '1', 'title'] },
-        { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 9 }], path: ['messages', '1', 'private'] }
+        { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 9 }], path: ['messages', 0, 'title'] },
+        { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 9 }], path: ['messages', 0, 'private'] },
+        { message: 'Failed auth policy check on title', locations: [{ line: 6, column: 9 }], path: ['messages', 1, 'title'] },
+        { message: 'Failed auth policy check on private', locations: [{ line: 7, column: 9 }], path: ['messages', 1, 'private'] }
       ]
     })
   })
@@ -467,7 +467,7 @@ describe('external policy', () => {
             ],
             path: [
               'messages',
-              '0',
+              0,
               'private'
             ]
           },
@@ -481,7 +481,7 @@ describe('external policy', () => {
             ],
             path: [
               'messages',
-              '1',
+              1,
               'private'
             ]
           }
@@ -564,7 +564,7 @@ describe('external policy', () => {
             ],
             path: [
               'messages',
-              '0',
+              0,
               'private'
             ]
           },
@@ -578,7 +578,7 @@ describe('external policy', () => {
             ],
             path: [
               'messages',
-              '1',
+              1,
               'private'
             ]
           }
@@ -930,7 +930,7 @@ describe('external policy', () => {
           ],
           path: [
             '_entities',
-            '0'
+            0
           ]
         }
       ]

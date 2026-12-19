@@ -125,8 +125,8 @@ test('interface - should protect an interface field on every implementation', as
       ]
     },
     errors: [
-      failedPolicy('email', ['accounts', '0', 'email'], 17),
-      failedPolicy('email', ['accounts', '1', 'email'], 17)
+      failedPolicy('email', ['accounts', 0, 'email'], 17),
+      failedPolicy('email', ['accounts', 1, 'email'], 17)
     ]
   })
 

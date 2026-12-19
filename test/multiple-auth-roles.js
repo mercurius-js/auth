@@ -262,12 +262,12 @@ describe('mutliple auth roles', () => {
         {
           message: 'Insufficient permission for private',
           locations: [{ line: 8, column: 9 }],
-          path: ['messages', '0', 'private']
+          path: ['messages', 0, 'private']
         },
         {
           message: 'Insufficient permission for private',
           locations: [{ line: 8, column: 9 }],
-          path: ['messages', '1', 'private']
+          path: ['messages', 1, 'private']
         }
       ]
     })
@@ -474,22 +474,22 @@ describe('mutliple auth roles', () => {
           {
             message: 'Insufficient permission for title',
             locations: [{ line: 6, column: 11 }],
-            path: ['messages', '0', 'title']
+            path: ['messages', 0, 'title']
           },
           {
             message: 'Insufficient permission for private',
             locations: [{ line: 7, column: 11 }],
-            path: ['messages', '0', 'private']
+            path: ['messages', 0, 'private']
           },
           {
             message: 'Insufficient permission for title',
             locations: [{ line: 6, column: 11 }],
-            path: ['messages', '1', 'title']
+            path: ['messages', 1, 'title']
           },
           {
             message: 'Insufficient permission for private',
             locations: [{ line: 7, column: 11 }],
-            path: ['messages', '1', 'private']
+            path: ['messages', 1, 'private']
           }
         ]
       })
@@ -869,7 +869,7 @@ describe('mutliple auth roles', () => {
               column: 7
             }
           ],
-          path: ['_entities', '0']
+          path: ['_entities', 0]
         }
       ]
     })

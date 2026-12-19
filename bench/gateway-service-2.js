@@ -1,7 +1,7 @@
 'use strict'
 
 const Fastify = require('fastify')
-const mercurius = require('mercurius')
+const { mercuriusFederationPlugin } = require('@mercuriusjs/federation')
 
 const app = Fastify()
 
@@ -80,10 +80,9 @@ const resolvers = {
   }
 }
 
-app.register(mercurius, {
+app.register(mercuriusFederationPlugin, {
   schema,
   resolvers,
-  federationMetadata: true,
   graphiql: false,
   jit: 1
 })

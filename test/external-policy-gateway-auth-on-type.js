@@ -302,7 +302,7 @@ describe('gateway', () => {
             ],
             path: [
               'topPosts',
-              '0',
+              0,
               'author',
               'name'
             ]
@@ -317,7 +317,7 @@ describe('gateway', () => {
             ],
             path: [
               'topPosts',
-              '1',
+              1,
               'author',
               'name'
             ]
@@ -332,7 +332,7 @@ describe('gateway', () => {
             ],
             path: [
               'topPosts',
-              '0',
+              0,
               'author',
               'id'
             ]
@@ -347,7 +347,7 @@ describe('gateway', () => {
             ],
             path: [
               'topPosts',
-              '1',
+              1,
               'author',
               'id'
             ]

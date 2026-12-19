@@ -13,7 +13,10 @@ const immediate = promisify(setImmediate)
 test('polling interval with a new schema should trigger refresh of schema policy build', async (t) => {
   const clock = FakeTimers.install({
     shouldAdvanceTime: true,
-    advanceTimeDelta: 40
+    advanceTimeDelta: 40,
+    // fake-timers >= 13 also fakes nextTick and queueMicrotask by default,
+    // which stalls the gateway's schema polling requests
+    toNotFake: ['nextTick', 'queueMicrotask']
   })
   t.after(() => clock.uninstall())
 
@@ -196,7 +199,10 @@ test('polling a filtered schema should complete the refresh successfully', async
 
   const clock = FakeTimers.install({
     shouldAdvanceTime: true,
-    advanceTimeDelta: 40
+    advanceTimeDelta: 40,
+    // fake-timers >= 13 also fakes nextTick and queueMicrotask by default,
+    // which stalls the gateway's schema polling requests
+    toNotFake: ['nextTick', 'queueMicrotask']
   })
   t.after(() => clock.uninstall())
 
