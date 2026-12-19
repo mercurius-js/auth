@@ -238,7 +238,7 @@ const directivePolicy = composeDirectivePolicy<ScopeCheck, string[]>({
   evaluate (check, prepared) {
     expect(check).type.toBe<ScopeCheck>()
     expect(prepared).type.toBe<string[]>()
-    return true
+    return prepared.includes(check.scope) ? true : new Error('forbidden')
   },
   onDeny (context, info) {
     expect(context).type.toBe<MercuriusContext>()

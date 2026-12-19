@@ -151,3 +151,17 @@ test('compose - run: first evaluates every check when none is decisive', async (
   t.assert.strictEqual(await compose([pass, pass], 'and', 'first')({}), true)
   t.assert.strictEqual(await compose([fail, fail], 'or', 'first')({}), false)
 })
+
+test('compose - only true passes: a truthy value or a returned Error does not', async (t) => {
+  t.plan(6)
+
+  const truthy = async () => 'yes'
+  const error = async () => new Error('forbidden')
+
+  t.assert.strictEqual(await compose([truthy], 'or')({}), false)
+  t.assert.strictEqual(await compose([error], 'or')({}), false)
+  t.assert.strictEqual(await compose([pass, truthy], 'and')({}), false)
+  t.assert.strictEqual(await compose([truthy, error], 'or', 'all')({}), false)
+  t.assert.strictEqual(await compose([pass, truthy], 'and', 'all')({}), false)
+  t.assert.strictEqual(await compose([truthy, pass], 'or', 'all')({}), true)
+})

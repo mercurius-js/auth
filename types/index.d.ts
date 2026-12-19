@@ -143,7 +143,7 @@ declare namespace mercuriusAuth {
      * Judge one check against the `prepare`d value. Called once per check of the
      * matching policy; the results are combined by the policy's relation.
      */
-    evaluate: (check: TCheck, prepared: TPrepared) => boolean | Promise<boolean>;
+    evaluate: (check: TCheck, prepared: TPrepared) => boolean | Error | Promise<boolean | Error>;
     /**
      * Derive the value the checks are judged against from the context. It runs once
      * per request: the first protected field to need it calls it, and every other

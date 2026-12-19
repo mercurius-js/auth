@@ -261,7 +261,7 @@ A composed policy distinguishes four outcomes:
 | Granted | `true` — the resolver runs. |
 | Denied | `false`, which the plugin reports as [`MER_AUTH_ERR_FAILED_POLICY_CHECK`](errors.md) naming the field. Provide `onDeny` to return your own error instead. |
 | Not evaluated | The error that `parseCheck`, `validate` or `prepare` threw, returned as the field's error. |
-| Denied by a check that failed | The error that `evaluate` threw, returned as the field's error. |
+| Denied by a check that failed | The error that `evaluate` threw or returned, returned as the field's error. |
 
 A check that throws is a check that did not pass, the way a `@fastify/auth` verifier that calls `done(err)` is: its error is reported only if the composition ends up denying, so one failing check cannot deny a field that another check grants under `OR`.
 
@@ -309,7 +309,7 @@ The composed policies are the GraphQL counterpart of [`@fastify/auth`](https://g
 
 Returns `{ applyPolicy, sdl, authDirective }`.
 
-- **evaluate** `(check: any, prepared: any) => boolean | Promise<boolean>` - judge one check against the `prepare`d value. Called once per check of the matching policy.
+- **evaluate** `(check: any, prepared: any) => boolean | Error | Promise<boolean | Error>` - judge one check against the `prepare`d value. Called once per check of the matching policy. The check passes only when it returns exactly `true`; throwing or returning an `Error` fails it as `applyPolicy` does, and that error becomes the field's error if the policy denies. Any other value, `'yes'` included, fails the check.
 - **parseCheck** `(node: ValueNode) => any` - parse one element of the directive's `checks` list. Throw to reject a malformed check.
 - **prepare** `(context: MercuriusContext) => any` (optional) - derive the value the checks are judged against from the context. It runs once per request: the first protected field that needs it calls it, and the other protected fields of that request reuse the result. If it throws, every field that needs it gets that error. When omitted, the context itself is passed to `evaluate`.
 - **onDeny** `(context: MercuriusContext, info: GraphQLResolveInfo) => Error | Promise<Error>` (optional) - the error returned when the composition denies. Defaults to returning `false`, which the plugin reports as `MER_AUTH_ERR_FAILED_POLICY_CHECK`. It may be async, and must return (or resolve to) an `Error`: the field is denied with `MER_AUTH_ERR_INVALID_POLICY` if it returns anything else, since a truthy non-`Error` would otherwise be read as a grant.
@@ -334,4 +334,4 @@ Returns the SDL defining the composed directive: the `<Name>Relation` enum, the 
 
 ### `compose(checks, relation, run)`
 
-Composes checks — predicates over any value — into a single check combined by `relation` (default: `'or'`) and evaluated according to `run` (default: `'first'`). An empty list of checks denies. Compositions nest.
+Composes checks — predicates over any value — into a single check combined by `relation` (default: `'or'`) and evaluated according to `run` (default: `'first'`). A check passes only when it returns (or resolves to) exactly `true`: a truthy value or a returned `Error` does not pass. An empty list of checks denies. Compositions nest.

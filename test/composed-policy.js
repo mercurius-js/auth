@@ -187,6 +187,30 @@ test('composed directive policy - a check parseCheck rejects becomes the field e
   t.assert.deepStrictEqual((await query(app, 'malformed', 'a')).errors[0].message, 'each check requires a non-empty scope')
 })
 
+test('composed directive policy - an evaluate that returns an Error denies with that error', async (t) => {
+  t.plan(3)
+
+  const app = await buildDirectiveApp(t, {
+    evaluate: (check, scopes) => scopes.includes(check.scope) ? true : new Error('forbidden')
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
+  const denied = await query(app, 'anyScope', 'c')
+  t.assert.strictEqual(denied.data.anyScope, null)
+  t.assert.strictEqual(denied.errors[0].message, 'forbidden')
+})
+
+test('composed directive policy - an evaluate that returns a truthy value other than true denies', async (t) => {
+  t.plan(2)
+
+  const app = await buildDirectiveApp(t, {
+    evaluate: (check, scopes) => scopes.includes(check.scope) ? true : 'yes'
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
+  t.assert.strictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
+})
+
 test('composed directive policy - onDeny replaces the default denial error', async (t) => {
   t.plan(2)
 
