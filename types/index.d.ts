@@ -145,9 +145,11 @@ declare namespace mercuriusAuth {
      */
     evaluate: (check: TCheck, prepared: TPrepared) => boolean | Error | Promise<boolean | Error>;
     /**
-     * Derive the value the checks are judged against from the context. It runs once
-     * per request: the first protected field to need it calls it, and every other
-     * protected field of the same request reuses the result. If it throws, the thrown
+     * Derive the value the checks are judged against from the context. In a query it
+     * runs once per request: the first protected field to need it calls it, and every
+     * other protected field of the same request reuses the result. In a mutation or a
+     * subscription it runs for every protected field, so a change of rights made by a
+     * mutation, or between the events of a subscription, applies. If it throws, the thrown
      * error becomes the error of every field that needs it, which distinguishes
      * "authorization unavailable" from a denial. When omitted, the context itself is
      * passed to `evaluate`.
@@ -181,7 +183,8 @@ declare namespace mercuriusAuth {
   export interface ComposedDirectivePolicyOptions<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TPrepared, TContext> {
     /**
      * Parse one element of the directive's `checks` list into a check. Throw to
-     * reject a malformed check: the error becomes the protected field's error.
+     * reject a malformed check: the error becomes the protected field's error. It
+     * must be synchronous: a returned promise makes the policy invalid.
      */
     parseCheck: (node: ValueNode) => TCheck;
     /**
@@ -202,7 +205,8 @@ declare namespace mercuriusAuth {
   export interface ComposedExternalPolicyOptions<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TPrepared, TContext> {
     /**
      * Validate one check of a policy value. Throw to reject it: the error becomes
-     * the protected field's error. When omitted, checks are evaluated as supplied.
+     * the protected field's error. When omitted, checks are evaluated as supplied. It
+     * must be synchronous: a returned promise makes the policy invalid.
      */
     validate?: (check: TCheck) => void;
   }

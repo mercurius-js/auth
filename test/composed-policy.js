@@ -3,6 +3,7 @@
 const { test } = require('node:test')
 const Fastify = require('fastify')
 const mercurius = require('mercurius')
+const { parse } = require('graphql')
 const mercuriusAuth = require('..')
 const { composeDirectivePolicy, composeExternalPolicy, composeDirectiveSdl } = require('..')
 const { MER_AUTH_ERR_INVALID_OPTS } = require('../lib/errors')
@@ -875,4 +876,190 @@ test('composed directive policy - without prepare the checks are judged against 
   })
 
   t.assert.deepStrictEqual(await query(app, 'singleCheck', 'a'), { data: { singleCheck: true } })
+})
+
+// A promise must never pass for a check or skip a validation, and its rejection must
+// not go unhandled: nothing awaits `parseCheck` or `validate`.
+const noUnhandledRejection = t => {
+  const rejections = []
+  const onRejection = reason => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+  return async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    t.assert.deepStrictEqual(rejections, [])
+  }
+}
+
+test('composed directive policy - an async parseCheck is an invalid policy', async (t) => {
+  t.plan(3)
+
+  const assertNoUnhandledRejection = noUnhandledRejection(t)
+  const app = await buildDirectiveApp(t, {
+    parseCheck: async node => {
+      throw new Error('rejected asynchronously')
+    },
+    // A check without a scope would pass: a promise must not reach evaluate.
+    evaluate: check => check.scope === undefined
+  })
+
+  const response = await query(app, 'anyScope', 'a')
+
+  t.assert.deepStrictEqual(response.data, { anyScope: null })
+  t.assert.deepStrictEqual(response.errors[0].message, 'parseCheck must be synchronous, it returned a promise')
+  await assertNoUnhandledRejection()
+})
+
+test('composed external policy - an async validate is an invalid policy', async (t) => {
+  t.plan(5)
+
+  const assertNoUnhandledRejection = noUnhandledRejection(t)
+  const app = await buildExternalApp(t, {
+    Query: {
+      anyScope: { checks: [{ sope: 'a' }] },
+      everyScope: { checks: [{ scope: 'a' }] }
+    }
+  }, {
+    validate: async check => {
+      if (check.scope === undefined) {
+        throw new Error('each check requires a scope')
+      }
+    },
+    evaluate: (check, scopes) => check.scope === undefined || scopes.includes(check.scope)
+  })
+
+  const response = await query(app, 'anyScope everyScope', 'a')
+
+  t.assert.deepStrictEqual(response.data, { anyScope: null, everyScope: null })
+  t.assert.strictEqual(response.errors.length, 2)
+  t.assert.deepStrictEqual(response.errors[0].message, 'validate must be synchronous, it returned a promise')
+  t.assert.deepStrictEqual(response.errors[1].message, 'validate must be synchronous, it returned a promise')
+  await assertNoUnhandledRejection()
+})
+
+test('composed external policy - the checks are read once, when the policy is first used', async (t) => {
+  t.plan(3)
+
+  const anyScope = { checks: [{ scope: 'a' }] }
+  const app = await buildExternalApp(t, { Query: { anyScope } }, {
+    validate: check => {
+      if (typeof check.scope !== 'string') {
+        throw new Error('each check requires a scope')
+      }
+    }
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), {
+    data: { anyScope: null },
+    errors: [{ message: 'Failed auth policy check on anyScope', locations: [{ line: 1, column: 9 }], path: ['anyScope'] }]
+  })
+
+  // A check added afterwards was never validated, and is not evaluated.
+  anyScope.checks.push({ scope: 'b' })
+
+  t.assert.deepStrictEqual((await query(app, 'anyScope', 'b')).data, { anyScope: null })
+  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).data, { anyScope: true })
+})
+
+test('composed directive policy - prepare runs for every protected field of a mutation', async (t) => {
+  t.plan(2)
+
+  const roles = new Map([['alice', 'admin']])
+  let prepared = 0
+  const { applyPolicy, sdl, authDirective } = composeDirectivePolicy({
+    checkInput: 'role: String!',
+    parseCheck: node => ({ role: node.fields.find(field => field.name.value === 'role').value.value }),
+    prepare: context => {
+      prepared += 1
+      return roles.get(context.user)
+    },
+    evaluate: (check, role) => role === check.role
+  })
+
+  const app = Fastify()
+  t.after(() => app.close())
+  app.register(mercurius, {
+    schema: `
+    ${sdl}
+
+    type Query {
+      ping: Boolean
+    }
+
+    type Mutation {
+      revokeAdmin: Boolean
+      adminAction: Boolean @auth(checks: [{ role: "admin" }])
+    }
+`,
+    resolvers: {
+      Query: { ping: () => true },
+      Mutation: {
+        revokeAdmin: (_, __, context) => roles.delete(context.user),
+        adminAction: () => true
+      }
+    },
+    context: () => ({ user: 'alice' })
+  })
+  app.register(mercuriusAuth, { authDirective, applyPolicy })
+  await app.ready()
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/graphql',
+    body: { query: 'mutation { before: adminAction revokeAdmin after: adminAction }' }
+  })
+
+  // The revocation made by the mutation is seen by the next root field.
+  t.assert.deepStrictEqual(response.json().data, { before: true, revokeAdmin: true, after: null })
+  t.assert.strictEqual(prepared, 2)
+})
+
+test('composed policies - prepare runs for every event of a subscription', async (t) => {
+  t.plan(4)
+
+  // graphql-js resolves every event of a subscription with the one context the
+  // subscription was started with, so a cached `prepare` would outlive a revocation.
+  let scopes
+  const context = {}
+  const info = { fieldName: 'secret', operation: { operation: 'subscription' } }
+  const directiveAST = parse('type Query { secret: String @auth(checks: [{ scope: "a" }]) }')
+    .definitions[0].fields[0].directives[0]
+
+  const directive = composeDirectivePolicy({ ...scopeCheckOptions, prepare: () => scopes })
+  const external = composeExternalPolicy({ evaluate: evaluateScopeCheck, prepare: () => scopes })
+
+  for (const [applyPolicy, policy] of [
+    [directive.applyPolicy, directiveAST],
+    [external.applyPolicy, { checks: [{ scope: 'a' }] }]
+  ]) {
+    scopes = ['a']
+    t.assert.strictEqual(await applyPolicy(policy, null, {}, context, info), true)
+    scopes = []
+    t.assert.strictEqual(await applyPolicy(policy, null, {}, context, info), false)
+  }
+})
+
+test('composed policies - the plugin rejects a composed policy registered for another directive or mode', async (t) => {
+  const register = async opts => {
+    const app = Fastify()
+    t.after(() => app.close())
+    app.register(mercurius, { schema: 'type Query { ping: Boolean }' })
+    app.register(mercuriusAuth, opts)
+    await app.ready()
+  }
+
+  const directive = composeDirectivePolicy({ ...scopeCheckOptions, authDirective: 'requires' })
+  const external = composeExternalPolicy({ evaluate: evaluateScopeCheck })
+
+  await t.assert.rejects(register({ applyPolicy: directive.applyPolicy, authDirective: 'auth' }), {
+    message: "Invalid options: opts.authDirective must be 'requires', the directive opts.applyPolicy was composed for."
+  })
+  await t.assert.rejects(register({ applyPolicy: directive.applyPolicy, mode: 'external' }), {
+    message: 'Invalid options: opts.applyPolicy was composed for directive mode, but opts.mode is external.'
+  })
+  await t.assert.rejects(register({ applyPolicy: external.applyPolicy, authDirective: 'auth' }), {
+    message: 'Invalid options: opts.applyPolicy was composed for external mode, but opts.mode is directive.'
+  })
+  await register({ applyPolicy: directive.applyPolicy, authDirective: directive.authDirective })
+  await register({ applyPolicy: external.applyPolicy, mode: 'external' })
 })

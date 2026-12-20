@@ -6,12 +6,13 @@
 - [Relations](#relations)
 - [Nesting checks](#nesting-checks)
 - [Errors](#errors)
+- [Limits](#limits)
 - [Relation to `@fastify/auth`](#relation-to-fastifyauth)
 - [API](#api)
 
 `applyPolicy` is called once per protected field and its single result allows or denies that field. When a field is protected by more than one condition — "an admin **or** the owner of the record" — the combination has to be written by hand in every `applyPolicy`.
 
-The composed policies do that combination for you: you provide a single check and the plugin composes the checks of a field with an `AND`/`OR` relation, the way [`@fastify/auth`](https://github.com/fastify/fastify-auth) composes verifiers for a route. They are built on top of `applyPolicy`, so nothing else about the plugin changes.
+The composed policies do that combination for you, for checks about the caller: you provide a single check and the plugin composes the checks of a field with an `AND`/`OR` relation, the way [`@fastify/auth`](https://github.com/fastify/fastify-auth) composes verifiers for a route. They are built on top of `applyPolicy`, so nothing else about the plugin changes.
 
 The plugin ships **no checks**: what a check contains, and what makes it pass, is entirely yours.
 
@@ -285,7 +286,17 @@ mercuriusAuth.composeDirectivePolicy({
 
 A `parseCheck`, `validate` or `prepare` failure signalled with something that is not an `Error` denies the field with `MER_AUTH_ERR_INVALID_POLICY`, so a policy that cannot be evaluated never grants access. `onDeny` may be async, and must likewise return (or resolve to) an `Error`: anything else denies with `MER_AUTH_ERR_INVALID_POLICY`, because a truthy non-`Error` would be read as a grant.
 
+The errors that `parseCheck`, `validate`, `prepare` and `evaluate` throw are returned to the client as they are, as they are for `applyPolicy`. Throw errors whose message is meant for the client, or remove internal details with mercurius' [`errorFormatter`](https://mercurius.dev/#/docs/api/options), so that a failing database lookup in `prepare` does not reveal its connection details.
+
 Leave `onDeny` out when using [schema replacement](schema-replacement.md). Replacement happens for a field whose policy returns `false`, and returning an error instead reports the error rather than replacing the value — which is the default denial's other advantage.
+
+## Limits
+
+- **Checks are about the caller.** `evaluate` receives a check and the value `prepare` derived from the context, never the parent object or the arguments of the field. A rule such as "the owner of the record" needs `parent`, so write it as an `applyPolicy` of its own, registered for a second directive, and combine it with the composed one on the field.
+- **`prepare` and the request.** In a query, `prepare` runs once per request context. In a mutation or a subscription it runs for every protected field: the root fields of a mutation run one after the other and can change the caller's rights, and a subscription resolves every event, for as long as it lives, with the context it was started with. The context must belong to one request: when the `context` option of mercurius returns an object that is reused across requests, a `prepare` result is reused with it.
+- **`parseCheck` and `validate` are synchronous.** Their results are cached with the policy. A function that returns a promise makes the policy invalid, and the field is denied with that error.
+- **Policy values are read once.** In External Policy mode, the checks of a policy value are copied and validated the first time a request needs them. Changing the policy object afterwards has no effect.
+- **The plugin and the policy must agree.** A composed `applyPolicy` remembers the mode and the directive it was composed for, and the plugin refuses to register with another mode or another `authDirective`, under which no field would be protected. Pass on the `authDirective` that `composeDirectivePolicy` returns.
 
 ## Relation to `@fastify/auth`
 
@@ -310,8 +321,8 @@ The composed policies are the GraphQL counterpart of [`@fastify/auth`](https://g
 Returns `{ applyPolicy, sdl, authDirective }`.
 
 - **evaluate** `(check: any, prepared: any) => boolean | Error | Promise<boolean | Error>` - judge one check against the `prepare`d value. Called once per check of the matching policy. The check passes only when it returns exactly `true`; throwing or returning an `Error` fails it as `applyPolicy` does, and that error becomes the field's error if the policy denies. Any other value, `'yes'` included, fails the check.
-- **parseCheck** `(node: ValueNode) => any` - parse one element of the directive's `checks` list. Throw to reject a malformed check.
-- **prepare** `(context: MercuriusContext) => any` (optional) - derive the value the checks are judged against from the context. It runs once per request: the first protected field that needs it calls it, and the other protected fields of that request reuse the result. If it throws, every field that needs it gets that error. When omitted, the context itself is passed to `evaluate`.
+- **parseCheck** `(node: ValueNode) => any` - parse one element of the directive's `checks` list. Throw to reject a malformed check. It must be synchronous: a returned promise makes the policy invalid.
+- **prepare** `(context: MercuriusContext) => any` (optional) - derive the value the checks are judged against from the context. In a query it runs once per request: the first protected field that needs it calls it, and the other protected fields of that request reuse the result. In a mutation or a subscription it runs for every protected field (see [Limits](#limits)). If it throws, every field that needs it gets that error. When omitted, the context itself is passed to `evaluate`.
 - **onDeny** `(context: MercuriusContext, info: GraphQLResolveInfo) => Error | Promise<Error>` (optional) - the error returned when the composition denies. Defaults to returning `false`, which the plugin reports as `MER_AUTH_ERR_FAILED_POLICY_CHECK`. It may be async, and must return (or resolve to) an `Error`: the field is denied with `MER_AUTH_ERR_INVALID_POLICY` if it returns anything else, since a truthy non-`Error` would otherwise be read as a grant.
 - **defaultRelation** `'and' | 'or'` (optional, default: `'or'`) - the relation applied to a field that does not specify one, or sets it to `null`.
 - **run** `'first' | 'all'` (optional, default: `'first'`) - `'first'` evaluates the checks of a policy in order and stops at the first check that decides the outcome, `'all'` evaluates every check concurrently.
@@ -324,9 +335,9 @@ The checks of a field are parsed once, not per request.
 
 Returns `{ applyPolicy }`. Takes the same options as `composeDirectivePolicy` except `parseCheck`, `authDirective` and `checkInput`, plus:
 
-- **validate** `(check: any) => void` (optional) - validate one check of a policy value. Throw to reject it. When omitted, checks are evaluated as supplied.
+- **validate** `(check: any) => void` (optional) - validate one check of a policy value. Throw to reject it. When omitted, checks are evaluated as supplied. It must be synchronous: a returned promise makes the policy invalid.
 
-The checks of a policy value are validated once, not per request.
+The checks of a policy value are copied and validated once, the first time a request needs them, not per request.
 
 ### `composeDirectiveSdl(authDirective, checkInput)`
 
