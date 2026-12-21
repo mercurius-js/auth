@@ -136,6 +136,35 @@ type User implements Account {
 
 The same applies to interfaces in [external policy mode](external-policy.md).
 
+## Unions and input types
+
+The plugin protects fields when they are resolved, so a policy on a type that has no fields of its own applies to the fields where that type is used. This applies in directive mode, with the matching directive locations, and to the same types named in an external `policy`.
+
+- A policy on a union type protects every field that returns the union. A member type reached through another field is not protected by the union's policy.
+- A policy on an input type or an input field is checked where a client sends it: on every field that takes it in an argument, at any depth, when the argument's value holds it. A protected input field sent as `null` is checked too, and so is one with a default value in the schema. `applyPolicy` receives the field that takes the argument.
+
+```graphql
+directive @auth(
+  requires: Role = ADMIN,
+) on OBJECT | FIELD_DEFINITION | UNION | INPUT_FIELD_DEFINITION
+
+union SearchResult @auth(requires: ADMIN) = User | Order
+
+input UserInput {
+  name: String
+  salary: Int @auth(requires: ADMIN)
+}
+
+type Query {
+  search(text: String): [SearchResult]
+  updateUser(id: ID!, user: UserInput): User
+}
+```
+
+Here `search` requires `ADMIN`, and `updateUser` requires it only when `user` holds a `salary`.
+
+The plugin refuses to register with an auth directive on an argument or an enum value, or with a policy on an enum or scalar type: no field could check it. Put the policy on the field, or on an input type or input field.
+
 ## Multiple Directives
 
 You can use multiple auth directives by registering the `mercurius-auth` plugin multiple times.
