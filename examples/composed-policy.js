@@ -6,30 +6,8 @@ const mercuriusAuth = require('..')
 
 const app = Fastify()
 
-// The application supplies one check — a required scope — and the plugin composes
-// the checks of a field with the field's AND/OR relation.
-const { applyPolicy, sdl, authDirective } = mercuriusAuth.composeDirectivePolicy({
-  checkInput: 'scope: String!',
-  parseCheck (node) {
-    if (node.kind !== 'ObjectValue') {
-      throw new Error('each check must be an object')
-    }
-    const scope = node.fields.find(field => field.name.value === 'scope')
-    if (scope?.value.kind !== 'StringValue') {
-      throw new Error('each check requires a scope')
-    }
-    return { scope: scope.value.value }
-  },
-  prepare (context) {
-    return context.auth.scopes
-  },
-  evaluate (check, scopes) {
-    return scopes.includes(check.scope)
-  }
-})
-
 const schema = `
-  ${sdl}
+  ${mercuriusAuth.composeDirectiveSdl('auth', 'scope: String!')}
 
   type Query {
     # granted to a caller holding either scope
@@ -56,8 +34,24 @@ app.register(mercuriusAuth, {
     const scopes = context.reply.request.headers['x-scopes'] ?? ''
     return { scopes: scopes.split(',').filter(Boolean) }
   },
-  applyPolicy,
-  authDirective
+  authDirective: 'auth',
+  // The application supplies one check — a required scope — and the plugin composes
+  // the checks of a field with the field's AND/OR relation.
+  composedPolicy: {
+    parseCheck (node) {
+      if (node.kind !== 'ObjectValue') {
+        throw new Error('each check must be an object')
+      }
+      const scope = node.fields.find(field => field.name.value === 'scope')
+      if (scope?.value.kind !== 'StringValue') {
+        throw new Error('each check requires a scope')
+      }
+      return { scope: scope.value.value }
+    },
+    evaluate (check, parent, args, context) {
+      return context.auth.scopes.includes(check.scope)
+    }
+  }
 })
 
 app.listen({ port: 3000 })

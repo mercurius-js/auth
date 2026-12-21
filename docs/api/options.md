@@ -7,6 +7,7 @@
 **mercurius-auth** supports the following options:
 
 * **applyPolicy** `(policy: any, parent: object, args: Record<string, any>, context: MercuriusContext, info: GraphQLResolveInfo) => Promise<boolean | Error>` - the policy promise to run when an auth protected field is selected by the query. This must return `true` in order to pass the check and allow access to the protected field.
+* **composedPolicy** `object` - instead of `applyPolicy`, the checks of each policy composed with an `AND`/`OR` relation: the plugin builds the `applyPolicy` itself, from its own `mode` and `authDirective`. See [Composed Policies](../composed-policies.md#api). Use either `applyPolicy` or `composedPolicy`.
 * **authContext** `(context: MercuriusContext) => object | Promise<object>` (optional) - assigns the returned data to `MercuriusContext.auth` for use in the `applyPolicy` function. This runs within a [`preExecution`](https://mercurius.dev/#/docs/hooks?id=preexecution) Mercurius GraphQL request hook.
 * **mode** `'directive' | 'external'` (optional, default: `'directive'`) - the mode of operation for the plugin. Depending on the mode of operation selected, this has the following options:
 

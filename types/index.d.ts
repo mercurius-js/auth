@@ -53,6 +53,10 @@ declare namespace mercuriusAuth {
      */
     applyPolicy: ApplyPolicyHandler<TParent, TArgs, TContext, TPolicy>
     /**
+     * Use either `applyPolicy` or `composedPolicy`.
+     */
+    composedPolicy?: never;
+    /**
      * Assigns the returned data to `MercuriusContext.auth` for use in the `applyPolicy` function.
      */
     authContext?: AuthContextHandler<TContext>;
@@ -101,7 +105,35 @@ declare namespace mercuriusAuth {
     filterSchema?: boolean;
   }
 
-  export type MercuriusAuthOptions<TParent=any, TArgs=any, TContext=MercuriusContext, TPolicy=any> = MercuriusAuthDirectiveOptions<TParent, TArgs, TContext, TPolicy> | MercuriusAuthExternalPolicyOptions<TParent, TArgs, TContext, TPolicy>
+  /**
+   * Directive mode with a composed policy: the plugin builds the `applyPolicy` from
+   * `composedPolicy`, reading the checks from its own `authDirective`.
+   */
+  export interface MercuriusAuthComposedDirectiveOptions<TParent=any, TArgs=any, TContext=MercuriusContext, TCheck=any> extends Omit<MercuriusAuthDirectiveOptions<TParent, TArgs, TContext>, 'applyPolicy' | 'composedPolicy'> {
+    applyPolicy?: never;
+    /**
+     * The checks of the auth directive, composed with an AND/OR relation.
+     */
+    composedPolicy: ComposedDirectivePolicyOptions<TCheck, TParent, TArgs, TContext>;
+  }
+
+  /**
+   * External Policy mode with a composed policy: the plugin builds the `applyPolicy`
+   * from `composedPolicy`, reading the checks from its own `policy` values.
+   */
+  export interface MercuriusAuthComposedExternalPolicyOptions<TParent=any, TArgs=any, TContext=MercuriusContext, TCheck=any> extends Omit<MercuriusAuthExternalPolicyOptions<TParent, TArgs, TContext>, 'applyPolicy' | 'composedPolicy'> {
+    applyPolicy?: never;
+    /**
+     * The checks of the policy values, composed with an AND/OR relation.
+     */
+    composedPolicy: ComposedExternalPolicyOptions<TCheck, TParent, TArgs, TContext>;
+  }
+
+  export type MercuriusAuthOptions<TParent=any, TArgs=any, TContext=MercuriusContext, TPolicy=any> =
+    | MercuriusAuthDirectiveOptions<TParent, TArgs, TContext, TPolicy>
+    | MercuriusAuthExternalPolicyOptions<TParent, TArgs, TContext, TPolicy>
+    | MercuriusAuthComposedDirectiveOptions<TParent, TArgs, TContext>
+    | MercuriusAuthComposedExternalPolicyOptions<TParent, TArgs, TContext>
 
   export interface MercuriusAuthContext extends Record<string, any> {}
 
@@ -118,9 +150,9 @@ declare namespace mercuriusAuth {
   export type AuthRun = 'all' | 'first'
 
   /**
-   * A single auth check: a predicate over the value the checks are evaluated against.
+   * A single auth check for `compose`: a predicate over the value it is given.
    */
-  export type AuthCheck<TPrepared=MercuriusContext> = (prepared: TPrepared) => boolean | Promise<boolean>
+  export type AuthCheck<TValue=MercuriusContext> = (value: TValue) => boolean | Error | Promise<boolean | Error>
 
   /**
    * Compose auth checks into a single check combined by `relation` (default: `'or'`)
@@ -128,40 +160,30 @@ declare namespace mercuriusAuth {
    * denies, and any relation that is not exactly `'or'` combines as AND, so
    * composition can never fail open. Compositions nest.
    */
-  export function compose<TPrepared=MercuriusContext>(
-    checks: ReadonlyArray<AuthCheck<TPrepared>>,
+  export function compose<TValue=MercuriusContext>(
+    checks: ReadonlyArray<AuthCheck<TValue>>,
     relation?: AuthRelation,
     run?: AuthRun
-  ): (prepared: TPrepared) => Promise<boolean>
+  ): (value: TValue) => Promise<boolean>
 
   /**
-   * The options shared by both composed policy modes: how one check is judged, and
-   * what happens around it.
+   * The hooks shared by both composed policy modes: how one check is judged, and what
+   * happens around it.
    */
-  export interface ComposedPolicyOptions<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext> {
+  export interface ComposedPolicyOptions<TCheck=any, TParent=any, TArgs=any, TContext=MercuriusContext> {
     /**
-     * Judge one check against the `prepare`d value. Called once per check of the
-     * matching policy; the results are combined by the policy's relation.
+     * Judge one check of a protected field. It receives the check and the arguments
+     * `applyPolicy` receives, so a check can be about the caller (`context.auth`, as
+     * `authContext` sets it) or about the record (`parent`). The check passes only
+     * when it returns exactly `true`; throwing or returning an `Error` fails it, and
+     * that error becomes the field's error if the policy denies.
      */
-    evaluate: (check: TCheck, prepared: TPrepared) => boolean | Error | Promise<boolean | Error>;
-    /**
-     * Derive the value the checks are judged against from the context. In a query it
-     * runs once per request: the first protected field to need it calls it, and every
-     * other protected field of the same request reuses the result. In a mutation or a
-     * subscription it runs for every protected field, so a change of rights made by a
-     * mutation, or between the events of a subscription, applies. If it throws, the thrown
-     * error becomes the error of every field that needs it, which distinguishes
-     * "authorization unavailable" from a denial. When omitted, the context itself is
-     * passed to `evaluate`.
-     */
-    prepare?: (context: TContext) => TPrepared | Promise<TPrepared>;
+    evaluate: (check: TCheck, parent: TParent, args: TArgs, context: TContext, info: GraphQLResolveInfo) => boolean | Error | Promise<boolean | Error>;
     /**
      * The error returned when the composition denies; it may be async. When omitted,
-     * the composed policy returns `false` and the plugin raises
-     * `MER_AUTH_ERR_FAILED_POLICY_CHECK`. It must return (or resolve to) an `Error`:
-     * anything else denies the field with
-     * `MER_AUTH_ERR_INVALID_POLICY`, because a truthy non-`Error` would be read as a
-     * grant.
+     * the plugin raises `MER_AUTH_ERR_FAILED_POLICY_CHECK`. It must return (or resolve
+     * to) an `Error`: anything else denies the field with `MER_AUTH_ERR_INVALID_POLICY`,
+     * because a truthy non-`Error` would be read as a grant.
      */
     onDeny?: (context: TContext, info: GraphQLResolveInfo) => Error | Promise<Error>;
     /**
@@ -178,37 +200,32 @@ declare namespace mercuriusAuth {
   }
 
   /**
-   * The options of a composed `directive` mode policy.
+   * The composed policy of a `directive` mode registration. The plugin reads the
+   * checks from its own `authDirective`, which the schema must define with
+   * `composeDirectiveSdl`.
    */
-  export interface ComposedDirectivePolicyOptions<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TPrepared, TContext> {
+  export interface ComposedDirectivePolicyOptions<TCheck=any, TParent=any, TArgs=any, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TParent, TArgs, TContext> {
     /**
-     * Parse one element of the directive's `checks` list into a check. Throw to
-     * reject a malformed check: the error becomes the protected field's error. It
-     * must be synchronous: a returned promise makes the policy invalid.
+     * Parse one element of the directive's `checks` list into a check. It runs when
+     * the plugin registers: throw to reject a malformed check, and the plugin refuses
+     * to register. It must be synchronous.
      */
     parseCheck: (node: ValueNode) => TCheck;
-    /**
-     * The name of the composed auth directive (default: `'auth'`). The generated
-     * type names are derived from it, so several composed directives can coexist.
-     */
-    authDirective?: string;
-    /**
-     * The body of the generated `<Name>Check` input type
-     * (default: `'requires: [String!]!'`).
-     */
-    checkInput?: string;
+    validate?: never;
   }
 
   /**
-   * The options of a composed `external` mode policy.
+   * The composed policy of an `external` mode registration. The plugin reads the
+   * checks from its own `policy` values.
    */
-  export interface ComposedExternalPolicyOptions<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TPrepared, TContext> {
+  export interface ComposedExternalPolicyOptions<TCheck=any, TParent=any, TArgs=any, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TParent, TArgs, TContext> {
     /**
-     * Validate one check of a policy value. Throw to reject it: the error becomes
-     * the protected field's error. When omitted, checks are evaluated as supplied. It
-     * must be synchronous: a returned promise makes the policy invalid.
+     * Validate one check of a policy value. It runs when the plugin registers: throw
+     * to reject a check, and the plugin refuses to register. When omitted, checks are
+     * evaluated as supplied. It must be synchronous.
      */
     validate?: (check: TCheck) => void;
+    parseCheck?: never;
   }
 
   /**
@@ -217,29 +234,6 @@ declare namespace mercuriusAuth {
   export interface ComposedPolicy<TCheck=any> {
     checks: ReadonlyArray<TCheck>;
     relation?: AuthRelation | null;
-  }
-
-  /**
-   * Compose the checks of a `@<name>(checks: [...], relation: AND | OR)` directive
-   * into an `applyPolicy` for `directive` mode, alongside the `sdl` defining the
-   * directive and the `authDirective` name to register the plugin with.
-   */
-  export function composeDirectivePolicy<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext, TParent=any, TArgs=any>(
-    options: ComposedDirectivePolicyOptions<TCheck, TPrepared, TContext>
-  ): {
-    applyPolicy: ApplyPolicyHandler<TParent, TArgs, TContext, DirectiveNode>;
-    sdl: string;
-    authDirective: string;
-  }
-
-  /**
-   * Compose the checks of a `{ checks: [...], relation: 'and' | 'or' }` policy value
-   * into an `applyPolicy` for `external` mode.
-   */
-  export function composeExternalPolicy<TCheck=any, TPrepared=MercuriusContext, TContext=MercuriusContext, TParent=any, TArgs=any>(
-    options: ComposedExternalPolicyOptions<TCheck, TPrepared, TContext>
-  ): {
-    applyPolicy: ApplyPolicyHandler<TParent, TArgs, TContext, ComposedPolicy<TCheck>>;
   }
 
   /**

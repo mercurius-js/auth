@@ -8,12 +8,12 @@ import mercuriusAuth, {
   AuthContextHandler,
   AuthRelation,
   ComposedPolicy,
+  MercuriusAuthComposedDirectiveOptions,
+  MercuriusAuthComposedExternalPolicyOptions,
   MercuriusAuthContext,
   MercuriusAuthOptions,
   compose,
-  composeDirectivePolicy,
-  composeDirectiveSdl,
-  composeExternalPolicy
+  composeDirectiveSdl
 } from '..'
 
 const app = fastify()
@@ -216,68 +216,98 @@ interface ScopeCheck {
 }
 
 // 1. The core combinator
-expect(compose<string[]>([scopes => scopes.includes('admin')])).type.toBe<(prepared: string[]) => Promise<boolean>>()
-expect(compose<string[]>([async scopes => scopes.includes('admin')], 'and')).type.toBe<(prepared: string[]) => Promise<boolean>>()
-expect(compose<string[]>([scopes => scopes.includes('admin')], 'or', 'first')).type.toBe<(prepared: string[]) => Promise<boolean>>()
-expect(compose([context => typeof context.auth !== 'undefined'])).type.toBe<(prepared: MercuriusContext) => Promise<boolean>>()
+expect(compose<string[]>([scopes => scopes.includes('admin')])).type.toBe<(value: string[]) => Promise<boolean>>()
+expect(compose<string[]>([async scopes => scopes.includes('admin')], 'and')).type.toBe<(value: string[]) => Promise<boolean>>()
+expect(compose<string[]>([scopes => scopes.includes('admin')], 'or', 'first')).type.toBe<(value: string[]) => Promise<boolean>>()
+expect(compose([context => typeof context.auth !== 'undefined'])).type.toBe<(value: MercuriusContext) => Promise<boolean>>()
 
-// 2. Directive mode
-const directivePolicy = composeDirectivePolicy<ScopeCheck, string[]>({
-  checkInput: 'scope: String!',
+// 2. Directive mode: the plugin builds the applyPolicy from its own authDirective
+app.register(mercuriusAuth, {
   authDirective: 'auth',
-  defaultRelation: 'or',
-  run: 'all',
-  parseCheck (node) {
-    expect(node).type.toBe<ValueNode>()
-    return { scope: 'admin' }
-  },
-  prepare (context) {
-    expect(context).type.toBe<MercuriusContext>()
-    return []
-  },
-  evaluate (check, prepared) {
-    expect(check).type.toBe<ScopeCheck>()
-    expect(prepared).type.toBe<string[]>()
-    return prepared.includes(check.scope) ? true : new Error('forbidden')
-  },
-  onDeny (context, info) {
-    expect(context).type.toBe<MercuriusContext>()
-    expect(info).type.toBe<GraphQLResolveInfo>()
-    return new Error('denied')
+  filterSchema: true,
+  composedPolicy: {
+    defaultRelation: 'or',
+    run: 'all',
+    parseCheck (node) {
+      expect(node).type.toBe<ValueNode>()
+      return { scope: 'admin' }
+    },
+    evaluate (check, parent, args, context, info) {
+      expect(check).type.toBe<any>()
+      expect(context).type.toBe<MercuriusContext>()
+      expect(info).type.toBe<GraphQLResolveInfo>()
+      return true
+    },
+    onDeny (context, info) {
+      expect(context).type.toBe<MercuriusContext>()
+      expect(info).type.toBe<GraphQLResolveInfo>()
+      return new Error('denied')
+    }
   }
 })
 
-expect(directivePolicy.sdl).type.toBe<string>()
-expect(directivePolicy.authDirective).type.toBe<string>()
-expect(directivePolicy.applyPolicy).type.toBe<ApplyPolicyHandler<any, any, MercuriusContext, DirectiveNode>>()
+// Typed checks, parent and context
+const directiveOptions: MercuriusAuthComposedDirectiveOptions<CustomParent, CustomArgs, CustomContext, ScopeCheck> = {
+  authDirective: 'auth',
+  composedPolicy: {
+    parseCheck: () => ({ scope: 'admin' }),
+    evaluate (check, parent, args, context, info) {
+      expect(check).type.toBe<ScopeCheck>()
+      expect(parent).type.toBe<CustomParent>()
+      expect(args).type.toBe<CustomArgs>()
+      expect(context).type.toBe<CustomContext>()
+      expect(info).type.toBe<GraphQLResolveInfo>()
+      return context.auth?.identity === check.scope ? true : new Error('forbidden')
+    }
+  }
+}
 
-app.register(mercuriusAuth, {
-  authDirective: directivePolicy.authDirective,
-  applyPolicy: directivePolicy.applyPolicy
+app.register(mercuriusAuth, directiveOptions)
+
+// The plugin builds the applyPolicy: it cannot be passed as well
+expect(mercuriusAuth).type.not.toBeCallableWith(app, {
+  authDirective: 'auth',
+  applyPolicy: async () => true,
+  composedPolicy: { parseCheck: () => ({}), evaluate: () => true }
+})
+
+// Each mode reads the checks with its own hook
+expect(mercuriusAuth).type.not.toBeCallableWith(app, {
+  authDirective: 'auth',
+  composedPolicy: { validate: () => {}, evaluate: () => true }
 })
 
 // 3. External mode
-const externalPolicy = composeExternalPolicy<ScopeCheck, string[], CustomContext>({
-  prepare (context) {
-    expect(context).type.toBe<CustomContext>()
-    return []
+const externalOptions: MercuriusAuthComposedExternalPolicyOptions<CustomParent, CustomArgs, CustomContext, ScopeCheck> = {
+  mode: 'external',
+  policy: {
+    Query: {
+      messages: { checks: [{ scope: 'admin' }], relation: 'and' }
+    }
   },
-  evaluate (check, prepared) {
-    expect(check).type.toBe<ScopeCheck>()
-    expect(prepared).type.toBe<string[]>()
-    return true
-  },
-  validate (check) {
-    expect(check).type.toBe<ScopeCheck>()
-  },
-  async onDeny (context, info) {
-    expect(context).type.toBe<CustomContext>()
-    expect(info).type.toBe<GraphQLResolveInfo>()
-    return new Error('denied')
+  composedPolicy: {
+    validate (check) {
+      expect(check).type.toBe<ScopeCheck>()
+    },
+    evaluate (check, parent, args, context) {
+      expect(check).type.toBe<ScopeCheck>()
+      expect(context).type.toBe<CustomContext>()
+      return true
+    },
+    async onDeny (context, info) {
+      expect(context).type.toBe<CustomContext>()
+      expect(info).type.toBe<GraphQLResolveInfo>()
+      return new Error('denied')
+    }
   }
-})
+}
 
-expect(externalPolicy.applyPolicy).type.toBe<ApplyPolicyHandler<any, any, CustomContext, ComposedPolicy<ScopeCheck>>>()
+app.register(mercuriusAuth, externalOptions)
+
+expect(mercuriusAuth).type.not.toBeCallableWith(app, {
+  mode: 'external',
+  composedPolicy: { evaluate: () => true, onDeny: async () => 'denied' }
+})
 
 const composedPolicy: ComposedPolicy<ScopeCheck> = {
   checks: [{ scope: 'admin' }],
@@ -285,21 +315,6 @@ const composedPolicy: ComposedPolicy<ScopeCheck> = {
 }
 
 expect(composedPolicy.relation).type.toBe<AuthRelation | null | undefined>()
-
-expect(composeExternalPolicy).type.not.toBeCallableWith({
-  evaluate: () => true,
-  onDeny: async () => 'denied'
-})
-
-app.register(mercuriusAuth, {
-  mode: 'external',
-  applyPolicy: externalPolicy.applyPolicy,
-  policy: {
-    Query: {
-      messages: composedPolicy
-    }
-  }
-})
 
 // 4. The check type
 const scopeCheck: AuthCheck<string[]> = scopes => scopes.includes('admin')

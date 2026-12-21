@@ -3,17 +3,19 @@
 const { test } = require('node:test')
 const Fastify = require('fastify')
 const mercurius = require('mercurius')
-const { parse } = require('graphql')
+const { buildSchema } = require('graphql')
 const mercuriusAuth = require('..')
-const { composeDirectivePolicy, composeExternalPolicy, composeDirectiveSdl } = require('..')
+const { composeDirectiveSdl } = require('..')
+const { createComposedPolicy } = require('../lib/composed-policy')
 const { MER_AUTH_ERR_INVALID_OPTS } = require('../lib/errors')
 
 // A self-contained check for these tests: a required `scope`, judged against the
-// scopes the caller holds (sent as a comma separated `x-scopes` header). This
-// stands in for any application check, which the plugin knows nothing about.
-const heldScopes = context => {
+// scopes the caller holds (sent as a comma separated `x-scopes` header, and put on
+// `context.auth` by `authContext`). This stands in for any application check, which
+// the plugin knows nothing about.
+const authContext = context => {
   const scopes = context.reply.request.headers['x-scopes']
-  return typeof scopes === 'string' ? scopes.split(',').filter(Boolean) : []
+  return { scopes: typeof scopes === 'string' ? scopes.split(',').filter(Boolean) : [] }
 }
 
 const parseScopeCheck = node => {
@@ -27,14 +29,14 @@ const parseScopeCheck = node => {
   return { scope: scope.value.value }
 }
 
-const evaluateScopeCheck = (check, scopes) => scopes.includes(check.scope)
+const evaluateScopeCheck = (check, parent, args, context) => context.auth.scopes.includes(check.scope)
 
-const scopeCheckOptions = {
-  checkInput: 'scope: String!',
+const directiveComposedPolicy = {
   parseCheck: parseScopeCheck,
-  prepare: heldScopes,
   evaluate: evaluateScopeCheck
 }
+
+const sdl = composeDirectiveSdl('auth', 'scope: String!')
 
 const query = (app, selection, scopes) => app.inject({
   method: 'POST',
@@ -46,87 +48,99 @@ const query = (app, selection, scopes) => app.inject({
   body: JSON.stringify({ query: `query { ${selection} }` })
 }).then(response => JSON.parse(response.body))
 
-const buildDirectiveApp = async (t, opts) => {
+const register = async (t, { schema, resolvers, ...opts }) => {
   const app = Fastify()
   t.after(() => app.close())
 
-  const { applyPolicy, sdl, authDirective } = composeDirectivePolicy({ ...scopeCheckOptions, ...opts })
-
-  app.register(mercurius, {
-    schema: `
-    ${sdl}
-
-    type Query {
-      anyScope: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: OR)
-      everyScope: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: AND)
-      unqualified: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }])
-      repeated: Boolean @auth(checks: [{ scope: "a" }]) @auth(checks: [{ scope: "b" }])
-      noChecks: Boolean @auth(checks: [])
-      singleCheck: Boolean @auth(checks: { scope: "a" })
-      nullRelation: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: null)
-      malformed: Boolean @auth(checks: [{ scope: "" }])
-      unprotected: Boolean
-    }
-`,
-    resolvers: {
-      Query: {
-        anyScope: async () => true,
-        everyScope: async () => true,
-        unqualified: async () => true,
-        repeated: async () => true,
-        noChecks: async () => true,
-        singleCheck: async () => true,
-        nullRelation: async () => true,
-        malformed: async () => true,
-        unprotected: async () => true
-      }
-    }
-  })
-  app.register(mercuriusAuth, { mode: 'directive', authDirective, applyPolicy })
+  app.register(mercurius, { schema, resolvers })
+  app.register(mercuriusAuth, { authContext, ...opts })
 
   await app.ready()
   return app
 }
 
-const buildExternalApp = async (t, policy, opts) => {
-  const app = Fastify()
-  t.after(() => app.close())
+const directiveSchema = `
+  ${sdl}
 
-  const { applyPolicy } = composeExternalPolicy({
-    prepare: heldScopes,
-    evaluate: evaluateScopeCheck,
-    ...opts
-  })
+  type Query {
+    anyScope: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: OR)
+    everyScope: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: AND)
+    unqualified: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }])
+    repeated: Boolean @auth(checks: [{ scope: "a" }]) @auth(checks: [{ scope: "b" }])
+    noChecks: Boolean @auth(checks: [])
+    singleCheck: Boolean @auth(checks: { scope: "a" })
+    nullRelation: Boolean @auth(checks: [{ scope: "a" }, { scope: "b" }], relation: null)
+    unprotected: Boolean
+  }
+`
 
-  app.register(mercurius, {
-    schema: `
+const directiveResolvers = {
+  Query: {
+    anyScope: async () => true,
+    everyScope: async () => true,
+    unqualified: async () => true,
+    repeated: async () => true,
+    noChecks: async () => true,
+    singleCheck: async () => true,
+    nullRelation: async () => true,
+    unprotected: async () => true
+  }
+}
+
+const buildDirectiveApp = (t, composedPolicy, opts) => register(t, {
+  schema: directiveSchema,
+  resolvers: directiveResolvers,
+  authDirective: 'auth',
+  composedPolicy: { ...directiveComposedPolicy, ...composedPolicy },
+  ...opts
+})
+
+const buildExternalApp = (t, policy, composedPolicy) => register(t, {
+  schema: `
     type Query {
       anyScope: Boolean
       everyScope: Boolean
     }
-`,
-    resolvers: {
-      Query: {
-        anyScope: async () => true,
-        everyScope: async () => true
-      }
+  `,
+  resolvers: {
+    Query: {
+      anyScope: async () => true,
+      everyScope: async () => true
     }
-  })
-  app.register(mercuriusAuth, { mode: 'external', applyPolicy, policy })
+  },
+  mode: 'external',
+  policy,
+  composedPolicy: { evaluate: evaluateScopeCheck, ...composedPolicy }
+})
 
-  await app.ready()
-  return app
+// What the plugin rejects when it registers.
+const registerError = (t, opts) => register(t, opts).then(
+  () => { throw new Error('the plugin registered') },
+  error => error
+)
+
+// A promise must never pass for a check or skip a validation, and its rejection must
+// not go unhandled: nothing awaits `parseCheck` or `validate`.
+const noUnhandledRejection = t => {
+  const rejections = []
+  const onRejection = reason => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+  return async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    t.assert.deepStrictEqual(rejections, [])
+  }
 }
+
+const failed = fieldName => `Failed auth policy check on ${fieldName}`
 
 test('composed directive policy - OR grants when any check passes and denies when none do', async (t) => {
   t.plan(2)
 
   const app = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b,c'), {
-    data: { anyScope: true }
-  })
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'Failed auth policy check on anyScope')
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b,c'), { data: { anyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, failed('anyScope'))
 })
 
 test('composed directive policy - AND grants only when every check passes', async (t) => {
@@ -134,31 +148,24 @@ test('composed directive policy - AND grants only when every check passes', asyn
 
   const app = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), {
-    data: { everyScope: true }
-  })
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, failed('everyScope'))
 })
 
-test('composed directive policy - an omitted relation defaults to OR', async (t) => {
-  t.plan(1)
+test('composed directive policy - an omitted or null relation uses defaultRelation, OR unless set', async (t) => {
+  t.plan(6)
 
-  const app = await buildDirectiveApp(t)
+  const or = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual(await query(app, 'unqualified', 'a'), {
-    data: { unqualified: true }
-  })
-})
+  t.assert.deepStrictEqual(await query(or, 'unqualified', 'a'), { data: { unqualified: true } })
+  t.assert.deepStrictEqual(await query(or, 'nullRelation', 'a'), { data: { nullRelation: true } })
 
-test('composed directive policy - defaultRelation applies to a field with no relation', async (t) => {
-  t.plan(2)
+  const and = await buildDirectiveApp(t, { defaultRelation: 'and' })
 
-  const app = await buildDirectiveApp(t, { defaultRelation: 'and' })
-
-  t.assert.deepStrictEqual((await query(app, 'unqualified', 'a')).errors[0].message, 'Failed auth policy check on unqualified')
-  t.assert.deepStrictEqual(await query(app, 'unqualified', 'a,b'), {
-    data: { unqualified: true }
-  })
+  t.assert.deepStrictEqual((await query(and, 'unqualified', 'a')).errors[0].message, failed('unqualified'))
+  t.assert.deepStrictEqual((await query(and, 'nullRelation', 'a')).errors[0].message, failed('nullRelation'))
+  t.assert.deepStrictEqual(await query(and, 'unqualified', 'a,b'), { data: { unqualified: true } })
+  t.assert.deepStrictEqual(await query(and, 'nullRelation', 'a,b'), { data: { nullRelation: true } })
 })
 
 test('composed directive policy - repeating the directive ANDs the composed policies', async (t) => {
@@ -166,10 +173,8 @@ test('composed directive policy - repeating the directive ANDs the composed poli
 
   const app = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual(await query(app, 'repeated', 'a,b'), {
-    data: { repeated: true }
-  })
-  t.assert.deepStrictEqual((await query(app, 'repeated', 'a')).errors[0].message, 'Failed auth policy check on repeated')
+  t.assert.deepStrictEqual(await query(app, 'repeated', 'a,b'), { data: { repeated: true } })
+  t.assert.deepStrictEqual((await query(app, 'repeated', 'a')).errors[0].message, failed('repeated'))
 })
 
 test('composed directive policy - an empty checks list denies', async (t) => {
@@ -177,22 +182,48 @@ test('composed directive policy - an empty checks list denies', async (t) => {
 
   const app = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual((await query(app, 'noChecks', 'a,b')).errors[0].message, 'Failed auth policy check on noChecks')
+  t.assert.deepStrictEqual((await query(app, 'noChecks', 'a,b')).errors[0].message, failed('noChecks'))
 })
 
-test('composed directive policy - a check parseCheck rejects becomes the field error', async (t) => {
-  t.plan(1)
+test('composed directive policy - a single check is a list of one', async (t) => {
+  t.plan(2)
 
+  // GraphQL coerces a single value where a list is expected, so
+  // `checks: { scope: "a" }` is valid SDL for a one check list.
   const app = await buildDirectiveApp(t)
 
-  t.assert.deepStrictEqual((await query(app, 'malformed', 'a')).errors[0].message, 'each check requires a non-empty scope')
+  t.assert.deepStrictEqual(await query(app, 'singleCheck', 'a'), { data: { singleCheck: true } })
+  t.assert.deepStrictEqual((await query(app, 'singleCheck', 'b')).errors[0].message, failed('singleCheck'))
+})
+
+test('composed directive policy - an absent or null checks argument denies', async (t) => {
+  t.plan(2)
+
+  // A hand written directive can declare `checks` as nullable.
+  const app = await register(t, {
+    schema: `
+      input AuthCheck { scope: String! }
+      directive @auth(checks: [AuthCheck]) on FIELD_DEFINITION
+
+      type Query {
+        absent: Boolean @auth
+        nulled: Boolean @auth(checks: null)
+      }
+    `,
+    resolvers: { Query: { absent: async () => true, nulled: async () => true } },
+    authDirective: 'auth',
+    composedPolicy: directiveComposedPolicy
+  })
+
+  t.assert.deepStrictEqual((await query(app, 'absent', 'a')).errors[0].message, failed('absent'))
+  t.assert.deepStrictEqual((await query(app, 'nulled', 'a')).errors[0].message, failed('nulled'))
 })
 
 test('composed directive policy - an evaluate that returns an Error denies with that error', async (t) => {
   t.plan(3)
 
   const app = await buildDirectiveApp(t, {
-    evaluate: (check, scopes) => scopes.includes(check.scope) ? true : new Error('forbidden')
+    evaluate: (check, parent, args, context) => context.auth.scopes.includes(check.scope) ? true : new Error('forbidden')
   })
 
   t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
@@ -205,454 +236,70 @@ test('composed directive policy - an evaluate that returns a truthy value other 
   t.plan(2)
 
   const app = await buildDirectiveApp(t, {
-    evaluate: (check, scopes) => scopes.includes(check.scope) ? true : 'yes'
+    evaluate: (check, parent, args, context) => context.auth.scopes.includes(check.scope) ? true : 'yes'
   })
 
   t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
-  t.assert.strictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
+  t.assert.strictEqual((await query(app, 'everyScope', 'a')).errors[0].message, failed('everyScope'))
 })
 
-test('composed directive policy - onDeny replaces the default denial error', async (t) => {
-  t.plan(2)
+test('composed directive policy - evaluate receives the parent, the arguments, the context and the info', async (t) => {
+  t.plan(3)
+
+  // A check about the record, not only the caller: the owner of a message reads it.
+  const app = await register(t, {
+    schema: `
+      ${composeDirectiveSdl('auth', 'owner: Boolean, scope: String')}
+
+      type Message {
+        title: String
+        body: String @auth(checks: [{ owner: true }, { scope: "admin" }], relation: OR)
+      }
+
+      type Query {
+        message(id: ID!): Message
+      }
+    `,
+    resolvers: {
+      Query: {
+        message: async (_, { id }) => ({ id, owner: 'alice', title: 'hello', body: 'secret' })
+      }
+    },
+    authContext: context => ({ user: context.reply.request.headers['x-user'], scopes: [] }),
+    authDirective: 'auth',
+    composedPolicy: {
+      parseCheck: node => Object.fromEntries(node.fields.map(field => [field.name.value, field.value.value])),
+      evaluate: (check, parent, args, context, info) => {
+        if (check.owner === true) {
+          return info.fieldName === 'body' && parent.owner === context.auth.user
+        }
+        return context.auth.scopes.includes(check.scope)
+      }
+    }
+  })
+
+  const read = user => app.inject({
+    method: 'POST',
+    url: '/graphql',
+    headers: { 'content-type': 'application/json', 'x-user': user },
+    body: JSON.stringify({ query: '{ message(id: "1") { title body } }' })
+  }).then(response => JSON.parse(response.body))
+
+  t.assert.deepStrictEqual(await read('alice'), { data: { message: { title: 'hello', body: 'secret' } } })
+  const denied = await read('bob')
+  t.assert.deepStrictEqual(denied.data, { message: { title: 'hello', body: null } })
+  t.assert.strictEqual(denied.errors[0].message, failed('body'))
+})
+
+test('composed directive policy - onDeny replaces the default denial error, and is awaited', async (t) => {
+  t.plan(3)
 
   const app = await buildDirectiveApp(t, {
-    onDeny: (context, info) => new Error(`custom auth error on ${info.fieldName}`)
+    onDeny: async (context, info) => new Error(`custom auth error on ${info.fieldName}`)
   })
 
   t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'custom auth error on anyScope')
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), {
-    data: { anyScope: true }
-  })
-})
-
-test('composed directive policy - a prepare failure is the field error, not a denial', async (t) => {
-  t.plan(1)
-
-  const app = await buildDirectiveApp(t, {
-    prepare: () => { throw new Error('identity unavailable') },
-    onDeny: () => new Error('unauthorized')
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).errors[0].message, 'identity unavailable')
-})
-
-test('composed directive policy - the checks of a field are parsed once', async (t) => {
-  t.plan(3)
-
-  let parsed = 0
-  const app = await buildDirectiveApp(t, {
-    parseCheck: node => {
-      parsed += 1
-      return parseScopeCheck(node)
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
-  t.assert.strictEqual(parsed, 2)
-})
-
-test('composed directive policy - protects a type', async (t) => {
-  t.plan(2)
-
-  const app = Fastify()
-  t.after(() => app.close())
-
-  const { applyPolicy, sdl, authDirective } = composeDirectivePolicy(scopeCheckOptions)
-
-  app.register(mercurius, {
-    schema: `
-    ${sdl}
-
-    type Message @auth(checks: [{ scope: "a" }]) {
-      title: String
-    }
-
-    type Query {
-      message: Message
-    }
-`,
-    resolvers: {
-      Query: {
-        message: async () => ({ title: 'one' })
-      }
-    }
-  })
-  app.register(mercuriusAuth, { mode: 'directive', authDirective, applyPolicy })
-
-  await app.ready()
-
-  t.assert.deepStrictEqual(await query(app, 'message { title }', 'a'), {
-    data: { message: { title: 'one' } }
-  })
-  t.assert.deepStrictEqual((await query(app, 'message { title }', 'b')).errors[0].message, 'Failed auth policy check on title')
-})
-
-test('composed external policy - composes AND/OR over the policy values', async (t) => {
-  t.plan(4)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'or' },
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'and' }
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), { data: { anyScope: true } })
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'Failed auth policy check on anyScope')
-  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
-})
-
-test('composed external policy - rejects a relation it does not define', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      // The enum spelling of the directive, which is not what a policy value uses.
-      anyScope: { checks: [{ scope: 'a' }], relation: 'OR' },
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'ALL' }
-    }
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).errors[0].message, "Invalid auth policy on anyScope: relation must be either 'and' or 'or'")
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a,b')).errors[0].message, "Invalid auth policy on everyScope: relation must be either 'and' or 'or'")
-})
-
-test('composed external policy - defaultRelation applies to a policy with no relation', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }] }
-    }
-  }, { defaultRelation: 'and' })
-
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
-  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
-})
-
-test('composed external policy - a policy value without checks denies', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [] },
-      everyScope: 'user'
-    }
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).errors[0].message, 'Failed auth policy check on anyScope')
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
-})
-
-test('composed external policy - a check validate rejects becomes the field error', async (t) => {
-  t.plan(1)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: '' }] }
-    }
-  }, {
-    validate: check => {
-      if (check.scope === '') {
-        throw new Error('each check requires a non-empty scope')
-      }
-    }
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).errors[0].message, 'each check requires a non-empty scope')
-})
-
-test('composed external policy - the checks of a policy are validated once', async (t) => {
-  t.plan(3)
-
-  let validated = 0
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: 'a' }] }
-    }
-  }, {
-    validate: () => { validated += 1 }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
-  t.assert.strictEqual(validated, 1)
-})
-
-test('composed external policy - without prepare the checks are judged against the context', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: 'a' }] }
-    }
-  }, {
-    prepare: undefined,
-    evaluate: (check, context) => {
-      t.assert.strictEqual(typeof context.reply, 'object')
-      return evaluateScopeCheck(check, heldScopes(context))
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
-})
-
-test('composed directive policy - a directive without arguments denies', async (t) => {
-  t.plan(1)
-
-  const { applyPolicy } = composeDirectivePolicy(scopeCheckOptions)
-  const authDirectiveAST = { kind: 'Directive', name: { kind: 'Name', value: 'auth' } }
-
-  t.assert.strictEqual(await applyPolicy(authDirectiveAST, {}, {}, {}, { fieldName: 'add' }), false)
-})
-
-test('composed directive policy - rejects a relation it does not define', async (t) => {
-  t.plan(2)
-
-  const { applyPolicy } = composeDirectivePolicy({ ...scopeCheckOptions, prepare: () => ['a'] })
-  const directiveAST = relation => ({
-    kind: 'Directive',
-    name: { kind: 'Name', value: 'auth' },
-    arguments: [
-      {
-        kind: 'Argument',
-        name: { kind: 'Name', value: 'checks' },
-        value: {
-          kind: 'ListValue',
-          values: [
-            { kind: 'ObjectValue', fields: [{ kind: 'ObjectField', name: { kind: 'Name', value: 'scope' }, value: { kind: 'StringValue', value: 'a' } }] },
-            { kind: 'ObjectValue', fields: [{ kind: 'ObjectField', name: { kind: 'Name', value: 'scope' }, value: { kind: 'StringValue', value: 'b' } }] }
-          ]
-        }
-      },
-      { kind: 'Argument', name: { kind: 'Name', value: 'relation' }, value: relation }
-    ]
-  })
-
-  // An unknown enum value, and a value that is not an enum at all: a schema that
-  // declares the directive by hand can produce either, and neither is composed
-  // silently.
-  for (const relation of [{ kind: 'EnumValue', value: 'MAYBE' }, { kind: 'StringValue', value: 'or' }]) {
-    const result = await applyPolicy(directiveAST(relation), {}, {}, {}, { fieldName: 'add' })
-    t.assert.strictEqual(result.message, 'Invalid auth policy on add: relation must be either AND or OR')
-  }
-})
-
-test('composed directive policy - a parseCheck rejection that is not an Error is a coded policy error', async (t) => {
-  t.plan(2)
-
-  const { applyPolicy } = composeDirectivePolicy({
-    ...scopeCheckOptions,
-    parseCheck: () => { throw 'not an Error' } // eslint-disable-line no-throw-literal
-  })
-  const authDirectiveAST = {
-    kind: 'Directive',
-    name: { kind: 'Name', value: 'auth' },
-    arguments: [
-      {
-        kind: 'Argument',
-        name: { kind: 'Name', value: 'checks' },
-        value: { kind: 'ListValue', values: [{ kind: 'ObjectValue', fields: [] }] }
-      }
-    ]
-  }
-
-  const result = await applyPolicy(authDirectiveAST, {}, {}, {}, { fieldName: 'add' })
-
-  t.assert.strictEqual(result.code, 'MER_AUTH_ERR_INVALID_POLICY')
-  t.assert.strictEqual(result.message, 'Invalid auth policy on add: not an Error')
-})
-
-test('composed external policy - a prepare failure that is not an Error is a coded policy error', async (t) => {
-  t.plan(2)
-
-  const { applyPolicy } = composeExternalPolicy({
-    evaluate: evaluateScopeCheck,
-    prepare: () => { throw 'not an Error' } // eslint-disable-line no-throw-literal
-  })
-
-  const result = await applyPolicy({ checks: [{ scope: 'a' }] }, {}, {}, {}, { fieldName: 'add' })
-
-  t.assert.strictEqual(result.code, 'MER_AUTH_ERR_INVALID_POLICY')
-  t.assert.strictEqual(result.message, 'Invalid auth policy on add: not an Error')
-})
-
-test('composed directive sdl - names the generated types after the directive', async (t) => {
-  t.plan(6)
-
-  const sdl = composeDirectiveSdl()
-
-  t.assert.ok(sdl.includes('enum AuthRelation {'))
-  t.assert.ok(sdl.includes('input AuthCheck {'))
-  t.assert.ok(sdl.includes('requires: [String!]!'))
-  t.assert.ok(sdl.includes('directive @auth('))
-  t.assert.ok(sdl.includes('repeatable on OBJECT | FIELD_DEFINITION'))
-  t.assert.ok(composeDirectiveSdl('canAccess', 'scope: String!').includes('enum CanAccessRelation {'))
-})
-
-test('composed policy options - validates the options', async (t) => {
-  const invalid = [
-    [composeDirectivePolicy, null, 'opts must be an object.'],
-    [composeDirectivePolicy, {}, 'opts.evaluate must be a function.'],
-    [composeDirectivePolicy, { evaluate: () => true, prepare: 'nope' }, 'opts.prepare must be a function.'],
-    [composeDirectivePolicy, { evaluate: () => true, onDeny: 'nope' }, 'opts.onDeny must be a function.'],
-    [composeDirectivePolicy, { evaluate: () => true, defaultRelation: 'OR' }, "opts.defaultRelation must be either 'and' or 'or'."],
-    [composeDirectivePolicy, { evaluate: () => true, run: 'some' }, "opts.run must be either 'all' or 'first'."],
-    [composeDirectivePolicy, { evaluate: () => true }, 'opts.parseCheck must be a function.'],
-    [composeDirectivePolicy, { evaluate: () => true, parseCheck: () => ({}), authDirective: 1 }, 'opts.authDirective must be a string.'],
-    [composeDirectivePolicy, { evaluate: () => true, parseCheck: () => ({}), checkInput: 1 }, 'opts.checkInput must be a string.'],
-    [composeExternalPolicy, { evaluate: () => true, validate: 'nope' }, 'opts.validate must be a function.']
-  ]
-
-  t.plan(invalid.length)
-
-  for (const [composePolicy, opts, message] of invalid) {
-    t.assert.throws(() => composePolicy(opts), new MER_AUTH_ERR_INVALID_OPTS(message))
-  }
-})
-
-test('composed directive policy - a check that throws does not deny what another check grants', async (t) => {
-  t.plan(2)
-
-  const app = await buildDirectiveApp(t, {
-    evaluate: (check, scopes) => {
-      if (check.scope === 'a') {
-        throw new Error('scope service unavailable')
-      }
-      return scopes.includes(check.scope)
-    }
-  })
-
-  // OR: the check that passes decides, and the failing check's error is dropped.
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), { data: { anyScope: true } })
-  // AND, and OR with nothing left to grant: the failing check explains the denial.
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'scope service unavailable')
-})
-
-test('composed directive policy - a check that throws denies under AND', async (t) => {
-  t.plan(1)
-
-  const app = await buildDirectiveApp(t, {
-    evaluate: (check, scopes) => {
-      if (check.scope === 'b') {
-        throw new Error('scope service unavailable')
-      }
-      return scopes.includes(check.scope)
-    }
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a,b')).errors[0].message, 'scope service unavailable')
-})
-
-test('composed directive policy - a check rejection that is not an Error is a coded policy error', async (t) => {
-  t.plan(2)
-
-  const app = await buildDirectiveApp(t, {
-    evaluate: () => { throw 'not an Error' } // eslint-disable-line no-throw-literal
-  })
-
-  const { errors } = await query(app, 'anyScope', 'a')
-
-  t.assert.deepStrictEqual(errors[0].message, 'Invalid auth policy on anyScope: not an Error')
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).data, { anyScope: null })
-})
-
-test('composed directive policy - stops at the check that decides by default, and run: all runs every check', async (t) => {
-  t.plan(4)
-
-  const evaluated = []
-  const options = {
-    evaluate: (check, scopes) => {
-      evaluated.push(check.scope)
-      return scopes.includes(check.scope)
-    }
-  }
-
-  const shortCircuit = await buildDirectiveApp(t, options)
-
-  t.assert.deepStrictEqual(await query(shortCircuit, 'anyScope', 'a,b'), { data: { anyScope: true } })
-  t.assert.deepStrictEqual(evaluated.splice(0), ['a'])
-
-  const runAll = await buildDirectiveApp(t, { ...options, run: 'all' })
-
-  t.assert.deepStrictEqual(await query(runAll, 'anyScope', 'a,b'), { data: { anyScope: true } })
-  t.assert.deepStrictEqual(evaluated.splice(0).sort(), ['a', 'b'])
-})
-
-test('composed external policy - stops at the check that decides by default', async (t) => {
-  t.plan(2)
-
-  const evaluated = []
-  const app = await buildExternalApp(t, {
-    Query: {
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'and' }
-    }
-  }, {
-    evaluate: (check, scopes) => {
-      evaluated.push(check.scope)
-      return scopes.includes(check.scope)
-    }
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'b')).errors[0].message, 'Failed auth policy check on everyScope')
-  t.assert.deepStrictEqual(evaluated, ['a'])
-})
-
-test('composed directive policy - a single check is a list of one', async (t) => {
-  t.plan(2)
-
-  // GraphQL coerces a single value where a list is expected, so
-  // `checks: { scope: "a" }` is valid SDL for a one check list.
-  const app = await buildDirectiveApp(t)
-
-  t.assert.deepStrictEqual(await query(app, 'singleCheck', 'a'), { data: { singleCheck: true } })
-  t.assert.deepStrictEqual((await query(app, 'singleCheck', 'b')).errors[0].message, 'Failed auth policy check on singleCheck')
-})
-
-test('composed directive policy - a null checks argument denies', async (t) => {
-  t.plan(1)
-
-  // A hand written directive can declare `checks` as nullable.
-  const { applyPolicy } = composeDirectivePolicy(scopeCheckOptions)
-  const authDirectiveAST = {
-    kind: 'Directive',
-    name: { kind: 'Name', value: 'auth' },
-    arguments: [
-      { kind: 'Argument', name: { kind: 'Name', value: 'checks' }, value: { kind: 'NullValue' } }
-    ]
-  }
-
-  t.assert.strictEqual(await applyPolicy(authDirectiveAST, {}, {}, {}, { fieldName: 'add' }), false)
-})
-
-test('composed directive policy - parseCheck is called with the check node alone', async (t) => {
-  t.plan(2)
-
-  const app = await buildDirectiveApp(t, {
-    parseCheck: (...args) => {
-      t.assert.strictEqual(args.length, 1)
-      return parseScopeCheck(args[0])
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'singleCheck', 'a'), { data: { singleCheck: true } })
-})
-
-test('composed external policy - validate is called with the check alone', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: 'a' }] }
-    }
-  }, {
-    validate: (...args) => {
-      t.assert.strictEqual(args.length, 1)
-    }
-  })
-
+  t.assert.deepStrictEqual((await query(app, 'noChecks', 'c')).errors[0].message, 'custom auth error on noChecks')
   t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
 })
 
@@ -667,6 +314,365 @@ test('composed directive policy - an onDeny that does not return an Error still 
 
   t.assert.deepStrictEqual(response.data, { anyScope: null })
   t.assert.deepStrictEqual(response.errors[0].message, 'Invalid auth policy on anyScope: onDeny must return an Error')
+})
+
+test('composed directive policy - a check that throws does not deny what another check grants', async (t) => {
+  t.plan(2)
+
+  const app = await buildDirectiveApp(t, {
+    evaluate: (check, parent, args, context) => {
+      if (check.scope === 'a') {
+        throw new Error('scope service unavailable')
+      }
+      return context.auth.scopes.includes(check.scope)
+    }
+  })
+
+  // OR: the check that passes decides, and the failing check's error is dropped.
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), { data: { anyScope: true } })
+  // OR with nothing left to grant: the failing check explains the denial.
+  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'scope service unavailable')
+})
+
+test('composed directive policy - a check that throws denies under AND', async (t) => {
+  t.plan(1)
+
+  const app = await buildDirectiveApp(t, {
+    evaluate: (check, parent, args, context) => {
+      if (check.scope === 'b') {
+        throw new Error('scope service unavailable')
+      }
+      return context.auth.scopes.includes(check.scope)
+    }
+  })
+
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a,b')).errors[0].message, 'scope service unavailable')
+})
+
+test('composed directive policy - a check rejection that is not an Error is a coded policy error', async (t) => {
+  t.plan(2)
+
+  const app = await buildDirectiveApp(t, {
+    evaluate: () => { throw 'not an Error' } // eslint-disable-line no-throw-literal
+  })
+
+  const response = await query(app, 'anyScope', 'a')
+
+  t.assert.deepStrictEqual(response.data, { anyScope: null })
+  t.assert.deepStrictEqual(response.errors[0].message, 'Invalid auth policy on anyScope: not an Error')
+})
+
+test('composed directive policy - stops at the check that decides by default, and run: all runs every check', async (t) => {
+  t.plan(4)
+
+  const evaluated = []
+  const evaluate = (check, parent, args, context) => {
+    evaluated.push(check.scope)
+    return context.auth.scopes.includes(check.scope)
+  }
+
+  const shortCircuit = await buildDirectiveApp(t, { evaluate })
+
+  t.assert.deepStrictEqual(await query(shortCircuit, 'anyScope', 'a,b'), { data: { anyScope: true } })
+  t.assert.deepStrictEqual(evaluated.splice(0), ['a'])
+
+  const runAll = await buildDirectiveApp(t, { evaluate, run: 'all' })
+
+  t.assert.deepStrictEqual(await query(runAll, 'anyScope', 'a,b'), { data: { anyScope: true } })
+  t.assert.deepStrictEqual(evaluated.splice(0).sort(), ['a', 'b'])
+})
+
+test('composed directive policy - the checks are parsed once, when the plugin registers', async (t) => {
+  t.plan(4)
+
+  const parsed = []
+  const app = await buildDirectiveApp(t, {
+    parseCheck: (...args) => {
+      parsed.push(args.length)
+      return parseScopeCheck(args[0])
+    }
+  })
+
+  // Every check of the schema, each with the check node alone.
+  t.assert.strictEqual(parsed.length, 11)
+  t.assert.ok(parsed.every(length => length === 1))
+
+  t.assert.deepStrictEqual(await query(app, 'anyScope everyScope', 'a,b'), { data: { anyScope: true, everyScope: true } })
+  t.assert.strictEqual(parsed.length, 11)
+})
+
+test('composed directive policy - protects a type', async (t) => {
+  t.plan(2)
+
+  const app = await register(t, {
+    schema: `
+      ${sdl}
+
+      type Message @auth(checks: [{ scope: "a" }]) {
+        title: String
+      }
+
+      type Query {
+        message: Message
+      }
+    `,
+    resolvers: { Query: { message: async () => ({ title: 'one' }) } },
+    authDirective: 'auth',
+    composedPolicy: directiveComposedPolicy
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'message { title }', 'a'), { data: { message: { title: 'one' } } })
+  t.assert.deepStrictEqual((await query(app, 'message { title }', 'b')).errors[0].message, failed('title'))
+})
+
+test('composed directive policy - the default denial replaces the value when schema replacement is enabled', async (t) => {
+  t.plan(3)
+
+  const app = await register(t, {
+    schema: `
+      ${sdl}
+
+      type Message {
+        title: String
+        secret: String @auth(checks: [{ scope: "a" }])
+      }
+
+      type Query {
+        message: Message
+      }
+    `,
+    resolvers: { Query: { message: async () => ({ title: 'one', secret: 'classified' }) } },
+    authDirective: 'auth',
+    composedPolicy: directiveComposedPolicy,
+    outputPolicyErrors: { enabled: false, valueOverride: 'redacted' }
+  })
+
+  // Denying with `false` rather than an error is what lets the plugin replace the
+  // value instead of reporting a field error.
+  t.assert.deepStrictEqual(await query(app, 'message { title secret }', 'b'), {
+    data: { message: { title: 'one', secret: 'redacted' } }
+  })
+  const granted = await query(app, 'message { title secret }', 'a')
+  t.assert.deepStrictEqual(granted, { data: { message: { title: 'one', secret: 'classified' } } })
+  t.assert.strictEqual(granted.errors, undefined)
+})
+
+test('composed directive policy - filters the introspection schema', async (t) => {
+  t.plan(2)
+
+  const app = await register(t, {
+    schema: `
+      ${sdl}
+
+      type Query {
+        open: Boolean
+        secret: Boolean @auth(checks: [{ scope: "admin" }])
+      }
+    `,
+    resolvers: { Query: { open: async () => true, secret: async () => true } },
+    authDirective: 'auth',
+    composedPolicy: directiveComposedPolicy,
+    filterSchema: true
+  })
+
+  const fields = async scopes => (await query(app, '__type(name: "Query") { fields { name } }', scopes))
+    .data.__type.fields.map(field => field.name)
+
+  t.assert.deepStrictEqual(await fields('admin'), ['open', 'secret'])
+  t.assert.deepStrictEqual(await fields('guest'), ['open'])
+})
+
+test('composed directive policy - a policy that cannot be resolved stops the plugin from registering', async (t) => {
+  const cases = [
+    // A check parseCheck rejects, on a field and on a type.
+    ['type Query { field: Boolean @auth(checks: [{ scope: "" }]) }', directiveComposedPolicy, 'Invalid auth policy on Query.field: each check requires a non-empty scope'],
+    ['type Message @auth(checks: [{ scope: "" }]) { title: String } type Query { message: Message }', directiveComposedPolicy, 'Invalid auth policy on Message: each check requires a non-empty scope'],
+    // A rejection that is not an Error.
+    ['type Query { field: Boolean @auth(checks: [{ scope: "a" }]) }', { ...directiveComposedPolicy, parseCheck: () => { throw 'not an Error' } }, 'Invalid auth policy on Query.field: not an Error'], // eslint-disable-line no-throw-literal
+    // An enum value the generated directive does not define.
+    ['type Query { field: Boolean @auth(checks: [{ scope: "a" }], relation: MAYBE) }', directiveComposedPolicy, 'Invalid auth policy on Query.field: relation must be either AND or OR']
+  ]
+
+  t.plan(cases.length * 2)
+
+  for (const [schema, composedPolicy, message] of cases) {
+    const error = await registerError(t, {
+      schema: `${sdl}\n${schema}`,
+      resolvers: {},
+      authDirective: 'auth',
+      composedPolicy
+    })
+    t.assert.strictEqual(error.code, 'MER_AUTH_ERR_INVALID_POLICY')
+    t.assert.strictEqual(error.message, message)
+  }
+})
+
+test('composed directive policy - a relation that is not an enum stops the plugin from registering', async (t) => {
+  t.plan(1)
+
+  // A hand written directive can declare `relation` with another type.
+  const error = await registerError(t, {
+    schema: `
+      input AuthCheck { scope: String! }
+      directive @auth(checks: [AuthCheck!]!, relation: String) on FIELD_DEFINITION
+
+      type Query {
+        field: Boolean @auth(checks: [{ scope: "a" }], relation: "or")
+      }
+    `,
+    resolvers: {},
+    authDirective: 'auth',
+    composedPolicy: directiveComposedPolicy
+  })
+
+  t.assert.strictEqual(error.message, 'Invalid auth policy on Query.field: relation must be either AND or OR')
+})
+
+test('composed directive policy - an async parseCheck stops the plugin from registering', async (t) => {
+  t.plan(2)
+
+  const assertNoUnhandledRejection = noUnhandledRejection(t)
+  const error = await registerError(t, {
+    schema: `${sdl}\ntype Query { field: Boolean @auth(checks: [{ scope: "a" }]) }`,
+    resolvers: {},
+    authDirective: 'auth',
+    composedPolicy: {
+      ...directiveComposedPolicy,
+      parseCheck: async () => { throw new Error('rejected asynchronously') }
+    }
+  })
+
+  t.assert.strictEqual(error.message, 'Invalid auth policy on Query.field: parseCheck must be synchronous, it returned a promise')
+  await assertNoUnhandledRejection()
+})
+
+test('composed directive policy - the schema must define the directive the plugin looks for', async (t) => {
+  const cases = [
+    // The SDL was generated for another directive: no field would be protected.
+    `${composeDirectiveSdl('requires', 'scope: String!')}\ntype Query { field: Boolean @requires(checks: [{ scope: "a" }]) }`,
+    // A directive of that name without a `checks` argument.
+    'directive @auth on FIELD_DEFINITION\ntype Query { field: Boolean @auth }'
+  ]
+
+  t.plan(cases.length * 2)
+
+  for (const schema of cases) {
+    const error = await registerError(t, { schema, resolvers: {}, authDirective: 'auth', composedPolicy: directiveComposedPolicy })
+    t.assert.strictEqual(error.code, 'MER_AUTH_ERR_INVALID_OPTS')
+    t.assert.strictEqual(error.message, "Invalid options: the schema must define the @auth directive with a checks argument: add composeDirectiveSdl('auth') to it.")
+  }
+})
+
+test('composed policy - a policy that cannot be resolved after a schema replacement denies its field', async (t) => {
+  t.plan(4)
+
+  // When a gateway replaces its schema the plugin cannot refuse to register: the
+  // policies are resolved leniently, and a broken one denies its field.
+  const schema = buildSchema(`
+    ${sdl}
+
+    type Query {
+      broken: Boolean @auth(checks: [{ scope: "" }])
+      wrongRelation: Boolean @auth(checks: [{ scope: "a" }], relation: MAYBE)
+    }
+  `)
+  const { resolvePolicy, applyPolicy } = createComposedPolicy({ authDirective: 'auth', composedPolicy: directiveComposedPolicy })
+  const policy = {
+    Query: Object.fromEntries(Object.values(schema.getQueryType().getFields()).map(field => [field.name, field.astNode.directives]))
+  }
+
+  const resolved = resolvePolicy(schema, policy, { strict: false })
+  const context = { auth: { scopes: ['a'] } }
+
+  const broken = await applyPolicy(resolved.Query.broken[0], null, {}, context, { fieldName: 'broken' })
+  t.assert.ok(broken instanceof Error)
+  t.assert.strictEqual(broken.message, 'each check requires a non-empty scope')
+
+  const wrongRelation = await applyPolicy(resolved.Query.wrongRelation[0], null, {}, context, { fieldName: 'wrongRelation' })
+  t.assert.strictEqual(wrongRelation.code, 'MER_AUTH_ERR_INVALID_POLICY')
+  t.assert.strictEqual(wrongRelation.message, 'Invalid auth policy on wrongRelation: relation must be either AND or OR')
+})
+
+test('composed external policy - composes AND/OR over the policy values', async (t) => {
+  t.plan(4)
+
+  const app = await buildExternalApp(t, {
+    Query: {
+      anyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'or' },
+      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'and' }
+    }
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), { data: { anyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, failed('anyScope'))
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, failed('everyScope'))
+})
+
+test('composed external policy - an omitted or null relation uses defaultRelation', async (t) => {
+  t.plan(3)
+
+  const policy = {
+    Query: {
+      anyScope: { checks: [{ scope: 'a' }, { scope: 'b' }] },
+      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: null }
+    }
+  }
+
+  const or = await buildExternalApp(t, policy)
+  t.assert.deepStrictEqual(await query(or, 'anyScope everyScope', 'a'), { data: { anyScope: true, everyScope: true } })
+
+  const and = await buildExternalApp(t, policy, { defaultRelation: 'and' })
+  t.assert.deepStrictEqual((await query(and, 'anyScope everyScope', 'a')).data, { anyScope: null, everyScope: null })
+  t.assert.deepStrictEqual(await query(and, 'anyScope everyScope', 'a,b'), { data: { anyScope: true, everyScope: true } })
+})
+
+test('composed external policy - a policy value without checks denies', async (t) => {
+  t.plan(2)
+
+  const app = await buildExternalApp(t, {
+    Query: {
+      anyScope: 'admin',
+      everyScope: { relation: 'or' }
+    }
+  })
+
+  const response = await query(app, 'anyScope everyScope', 'admin')
+
+  t.assert.deepStrictEqual(response.data, { anyScope: null, everyScope: null })
+  t.assert.deepStrictEqual(response.errors.map(error => error.message).sort(), [failed('anyScope'), failed('everyScope')])
+})
+
+test('composed external policy - several policy values on a field are ANDed', async (t) => {
+  t.plan(2)
+
+  const app = await buildExternalApp(t, {
+    Query: {
+      everyScope: [{ checks: [{ scope: 'a' }] }, { checks: [{ scope: 'b' }] }]
+    }
+  })
+
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, failed('everyScope'))
+})
+
+test('composed external policy - stops at the check that decides by default', async (t) => {
+  t.plan(2)
+
+  const evaluated = []
+  const app = await buildExternalApp(t, {
+    Query: {
+      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'and' }
+    }
+  }, {
+    evaluate: (check, parent, args, context) => {
+      evaluated.push(check.scope)
+      return context.auth.scopes.includes(check.scope)
+    }
+  })
+
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'b')).errors[0].message, failed('everyScope'))
+  t.assert.deepStrictEqual(evaluated, ['a'])
 })
 
 test('composed external policy - an onDeny that does not return an Error still denies', async (t) => {
@@ -684,261 +690,26 @@ test('composed external policy - an onDeny that does not return an Error still d
   t.assert.deepStrictEqual(response.errors[0].message, 'Invalid auth policy on anyScope: onDeny must return an Error')
 })
 
-test('composed directive policy - the default denial replaces the value when schema replacement is enabled', async (t) => {
-  t.plan(3)
+test('composed external policy - the checks are validated once, when the plugin registers, with the check alone', async (t) => {
+  t.plan(4)
 
-  const app = Fastify()
-  t.after(() => app.close())
-
-  const { applyPolicy, sdl, authDirective } = composeDirectivePolicy(scopeCheckOptions)
-
-  app.register(mercurius, {
-    schema: `
-    ${sdl}
-
-    type Message {
-      title: String
-      secret: String @auth(checks: [{ scope: "a" }])
-    }
-
-    type Query {
-      message: Message
-    }
-`,
-    resolvers: {
-      Query: {
-        message: async () => ({ title: 'one', secret: 'classified' })
-      }
-    }
-  })
-  app.register(mercuriusAuth, {
-    mode: 'directive',
-    authDirective,
-    applyPolicy,
-    outputPolicyErrors: { enabled: false, valueOverride: 'redacted' }
-  })
-
-  await app.ready()
-
-  // Denying with `false` rather than an error is what lets the plugin replace the
-  // value instead of reporting a field error.
-  t.assert.deepStrictEqual(await query(app, 'message { title secret }', 'b'), {
-    data: { message: { title: 'one', secret: 'redacted' } }
-  })
-  const granted = await query(app, 'message { title secret }', 'a')
-  t.assert.deepStrictEqual(granted, {
-    data: { message: { title: 'one', secret: 'classified' } }
-  })
-  t.assert.strictEqual(granted.errors, undefined)
-})
-
-test('composed directive policy - prepare runs once per request', async (t) => {
-  t.plan(5)
-
-  let prepared = 0
-  const app = await buildDirectiveApp(t, {
-    prepare: context => {
-      prepared += 1
-      return heldScopes(context)
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'anyScope everyScope unqualified repeated', 'a,b'), {
-    data: { anyScope: true, everyScope: true, unqualified: true, repeated: true }
-  })
-  t.assert.strictEqual(prepared, 1)
-
-  const response = await query(app, 'anyScope everyScope', 'a')
-
-  t.assert.deepStrictEqual(response.data, { anyScope: true, everyScope: null })
-  t.assert.deepStrictEqual(response.errors[0].message, 'Failed auth policy check on everyScope')
-  t.assert.strictEqual(prepared, 2)
-})
-
-test('composed directive policy - a prepare failure is the error of every field of the request', async (t) => {
-  t.plan(3)
-
-  let prepared = 0
-  const app = await buildDirectiveApp(t, {
-    prepare: () => {
-      prepared += 1
-      throw new Error('identity unavailable')
-    }
-  })
-
-  const { errors } = await query(app, 'anyScope everyScope', 'a')
-
-  t.assert.deepStrictEqual(errors[0].message, 'identity unavailable')
-  t.assert.deepStrictEqual(errors[1].message, 'identity unavailable')
-  t.assert.strictEqual(prepared, 1)
-})
-
-test('composed external policy - prepare runs once per request', async (t) => {
-  t.plan(2)
-
-  let prepared = 0
+  const validated = []
   const app = await buildExternalApp(t, {
     Query: {
-      anyScope: { checks: [{ scope: 'a' }] },
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: 'and' }
+      anyScope: { checks: [{ scope: 'a' }, { scope: 'b' }] }
     }
   }, {
-    prepare: async context => {
-      prepared += 1
-      return heldScopes(context)
-    }
+    validate: (...args) => { validated.push(args) }
   })
 
-  t.assert.deepStrictEqual(await query(app, 'anyScope everyScope', 'a,b'), {
-    data: { anyScope: true, everyScope: true }
-  })
-  t.assert.strictEqual(prepared, 1)
-})
-
-test('composed directive policy - a null relation uses defaultRelation', async (t) => {
-  t.plan(3)
-
-  const orApp = await buildDirectiveApp(t)
-
-  t.assert.deepStrictEqual(await query(orApp, 'nullRelation', 'a'), { data: { nullRelation: true } })
-
-  const andApp = await buildDirectiveApp(t, { defaultRelation: 'and' })
-
-  t.assert.deepStrictEqual((await query(andApp, 'nullRelation', 'a')).errors[0].message, 'Failed auth policy check on nullRelation')
-  t.assert.deepStrictEqual(await query(andApp, 'nullRelation', 'a,b'), { data: { nullRelation: true } })
-})
-
-test('composed external policy - a null relation uses defaultRelation', async (t) => {
-  t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      everyScope: { checks: [{ scope: 'a' }, { scope: 'b' }], relation: null }
-    }
-  }, { defaultRelation: 'and' })
-
-  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'Failed auth policy check on everyScope')
-  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
-})
-
-test('composed directive policy - an async onDeny is awaited', async (t) => {
-  t.plan(2)
-
-  const app = await buildDirectiveApp(t, {
-    onDeny: async (context, info) => new Error(`custom auth error on ${info.fieldName}`)
-  })
-
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'c')).errors[0].message, 'custom auth error on anyScope')
+  t.assert.deepStrictEqual(validated, [[{ scope: 'a' }], [{ scope: 'b' }]])
   t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), { data: { anyScope: true } })
+  t.assert.strictEqual(validated.length, 2)
 })
 
-test('composed external policy - an async onDeny that does not resolve to an Error still denies', async (t) => {
+test('composed external policy - the checks are read when the plugin registers', async (t) => {
   t.plan(2)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ scope: 'a' }] }
-    }
-  }, { onDeny: async () => 'nope' })
-
-  const response = await query(app, 'anyScope', 'c')
-
-  t.assert.deepStrictEqual(response.data, { anyScope: null })
-  t.assert.deepStrictEqual(response.errors[0].message, 'Invalid auth policy on anyScope: onDeny must return an Error')
-})
-
-test('composed external policy - checks that are not a list are an invalid policy', async (t) => {
-  t.plan(3)
-
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: { scope: 'a' } },
-      everyScope: { checks: 'a' }
-    }
-  })
-
-  const response = await query(app, 'anyScope everyScope', 'a')
-
-  t.assert.deepStrictEqual(response.data, { anyScope: null, everyScope: null })
-  t.assert.deepStrictEqual(response.errors[0].message, 'Invalid auth policy on anyScope: checks must be an array')
-  t.assert.deepStrictEqual(response.errors[1].message, 'Invalid auth policy on everyScope: checks must be an array')
-})
-
-test('composed directive policy - without prepare the checks are judged against the context', async (t) => {
-  t.plan(2)
-
-  const app = await buildDirectiveApp(t, {
-    prepare: undefined,
-    evaluate: (check, context) => {
-      t.assert.strictEqual(typeof context.reply, 'object')
-      return evaluateScopeCheck(check, heldScopes(context))
-    }
-  })
-
-  t.assert.deepStrictEqual(await query(app, 'singleCheck', 'a'), { data: { singleCheck: true } })
-})
-
-// A promise must never pass for a check or skip a validation, and its rejection must
-// not go unhandled: nothing awaits `parseCheck` or `validate`.
-const noUnhandledRejection = t => {
-  const rejections = []
-  const onRejection = reason => rejections.push(reason)
-  process.on('unhandledRejection', onRejection)
-  t.after(() => process.off('unhandledRejection', onRejection))
-  return async () => {
-    await new Promise(resolve => setImmediate(resolve))
-    t.assert.deepStrictEqual(rejections, [])
-  }
-}
-
-test('composed directive policy - an async parseCheck is an invalid policy', async (t) => {
-  t.plan(3)
-
-  const assertNoUnhandledRejection = noUnhandledRejection(t)
-  const app = await buildDirectiveApp(t, {
-    parseCheck: async node => {
-      throw new Error('rejected asynchronously')
-    },
-    // A check without a scope would pass: a promise must not reach evaluate.
-    evaluate: check => check.scope === undefined
-  })
-
-  const response = await query(app, 'anyScope', 'a')
-
-  t.assert.deepStrictEqual(response.data, { anyScope: null })
-  t.assert.deepStrictEqual(response.errors[0].message, 'parseCheck must be synchronous, it returned a promise')
-  await assertNoUnhandledRejection()
-})
-
-test('composed external policy - an async validate is an invalid policy', async (t) => {
-  t.plan(5)
-
-  const assertNoUnhandledRejection = noUnhandledRejection(t)
-  const app = await buildExternalApp(t, {
-    Query: {
-      anyScope: { checks: [{ sope: 'a' }] },
-      everyScope: { checks: [{ scope: 'a' }] }
-    }
-  }, {
-    validate: async check => {
-      if (check.scope === undefined) {
-        throw new Error('each check requires a scope')
-      }
-    },
-    evaluate: (check, scopes) => check.scope === undefined || scopes.includes(check.scope)
-  })
-
-  const response = await query(app, 'anyScope everyScope', 'a')
-
-  t.assert.deepStrictEqual(response.data, { anyScope: null, everyScope: null })
-  t.assert.strictEqual(response.errors.length, 2)
-  t.assert.deepStrictEqual(response.errors[0].message, 'validate must be synchronous, it returned a promise')
-  t.assert.deepStrictEqual(response.errors[1].message, 'validate must be synchronous, it returned a promise')
-  await assertNoUnhandledRejection()
-})
-
-test('composed external policy - the checks are read once, when the policy is first used', async (t) => {
-  t.plan(3)
 
   const anyScope = { checks: [{ scope: 'a' }] }
   const app = await buildExternalApp(t, { Query: { anyScope } }, {
@@ -949,117 +720,97 @@ test('composed external policy - the checks are read once, when the policy is fi
     }
   })
 
-  t.assert.deepStrictEqual(await query(app, 'anyScope', 'b'), {
-    data: { anyScope: null },
-    errors: [{ message: 'Failed auth policy check on anyScope', locations: [{ line: 1, column: 9 }], path: ['anyScope'] }]
-  })
-
   // A check added afterwards was never validated, and is not evaluated.
   anyScope.checks.push({ scope: 'b' })
 
   t.assert.deepStrictEqual((await query(app, 'anyScope', 'b')).data, { anyScope: null })
-  t.assert.deepStrictEqual((await query(app, 'anyScope', 'a')).data, { anyScope: true })
+  t.assert.deepStrictEqual(await query(app, 'anyScope', 'a'), { data: { anyScope: true } })
 })
 
-test('composed directive policy - prepare runs for every protected field of a mutation', async (t) => {
+test('composed external policy - a policy that cannot be resolved stops the plugin from registering', async (t) => {
+  const validate = check => {
+    if (check.scope === '') {
+      throw new Error('each check requires a non-empty scope')
+    }
+  }
+  const cases = [
+    [{ Query: { anyScope: { checks: [{ scope: '' }] } } }, { validate }, 'Invalid auth policy on Query.anyScope: each check requires a non-empty scope'],
+    [{ Query: { anyScope: { checks: [{ scope: 'a' }], relation: 'AND' } } }, {}, "Invalid auth policy on Query.anyScope: relation must be either 'and' or 'or'"],
+    // A single check object, where a list is expected: plain JavaScript is not coerced.
+    [{ Query: { anyScope: { checks: { scope: 'a' } } } }, {}, 'Invalid auth policy on Query.anyScope: checks must be an array'],
+    [{ Query: { __typePolicy: { checks: [{ scope: '' }] } } }, { validate }, 'Invalid auth policy on Query: each check requires a non-empty scope']
+  ]
+
+  t.plan(cases.length)
+
+  for (const [policy, composedPolicy, message] of cases) {
+    const error = await registerError(t, {
+      schema: 'type Query { anyScope: Boolean }',
+      resolvers: {},
+      mode: 'external',
+      policy,
+      composedPolicy: { evaluate: evaluateScopeCheck, ...composedPolicy }
+    })
+    t.assert.strictEqual(error.message, message)
+  }
+})
+
+test('composed external policy - an async validate stops the plugin from registering', async (t) => {
   t.plan(2)
 
-  const roles = new Map([['alice', 'admin']])
-  let prepared = 0
-  const { applyPolicy, sdl, authDirective } = composeDirectivePolicy({
-    checkInput: 'role: String!',
-    parseCheck: node => ({ role: node.fields.find(field => field.name.value === 'role').value.value }),
-    prepare: context => {
-      prepared += 1
-      return roles.get(context.user)
-    },
-    evaluate: (check, role) => role === check.role
-  })
-
-  const app = Fastify()
-  t.after(() => app.close())
-  app.register(mercurius, {
-    schema: `
-    ${sdl}
-
-    type Query {
-      ping: Boolean
+  const assertNoUnhandledRejection = noUnhandledRejection(t)
+  const error = await registerError(t, {
+    schema: 'type Query { anyScope: Boolean }',
+    resolvers: {},
+    mode: 'external',
+    policy: { Query: { anyScope: { checks: [{ sope: 'a' }] } } },
+    composedPolicy: {
+      validate: async check => {
+        if (check.scope === undefined) {
+          throw new Error('each check requires a scope')
+        }
+      },
+      evaluate: (check, parent, args, context) => check.scope === undefined || context.auth.scopes.includes(check.scope)
     }
-
-    type Mutation {
-      revokeAdmin: Boolean
-      adminAction: Boolean @auth(checks: [{ role: "admin" }])
-    }
-`,
-    resolvers: {
-      Query: { ping: () => true },
-      Mutation: {
-        revokeAdmin: (_, __, context) => roles.delete(context.user),
-        adminAction: () => true
-      }
-    },
-    context: () => ({ user: 'alice' })
-  })
-  app.register(mercuriusAuth, { authDirective, applyPolicy })
-  await app.ready()
-
-  const response = await app.inject({
-    method: 'POST',
-    url: '/graphql',
-    body: { query: 'mutation { before: adminAction revokeAdmin after: adminAction }' }
   })
 
-  // The revocation made by the mutation is seen by the next root field.
-  t.assert.deepStrictEqual(response.json().data, { before: true, revokeAdmin: true, after: null })
-  t.assert.strictEqual(prepared, 2)
+  t.assert.strictEqual(error.message, 'Invalid auth policy on Query.anyScope: validate must be synchronous, it returned a promise')
+  await assertNoUnhandledRejection()
 })
 
-test('composed policies - prepare runs for every event of a subscription', async (t) => {
-  t.plan(4)
+test('composed policy options - validates the options', async (t) => {
+  const evaluate = () => true
+  const parseCheck = () => ({})
+  const invalid = [
+    [{ applyPolicy: async () => true, composedPolicy: { evaluate, parseCheck } }, 'opts.applyPolicy and opts.composedPolicy cannot be used together.'],
+    [{ composedPolicy: null }, 'opts.composedPolicy must be an object.'],
+    [{ composedPolicy: {} }, 'opts.composedPolicy.evaluate must be a function.'],
+    [{ composedPolicy: { evaluate, parseCheck, onDeny: 'nope' } }, 'opts.composedPolicy.onDeny must be a function.'],
+    [{ composedPolicy: { evaluate, parseCheck, defaultRelation: 'OR' } }, "opts.composedPolicy.defaultRelation must be either 'and' or 'or'."],
+    [{ composedPolicy: { evaluate, parseCheck, run: 'some' } }, "opts.composedPolicy.run must be either 'all' or 'first'."],
+    [{ composedPolicy: { evaluate } }, 'opts.composedPolicy.parseCheck must be a function.'],
+    [{ composedPolicy: { evaluate, parseCheck, validate: () => {} } }, 'opts.composedPolicy.validate is only used in external mode: use parseCheck in directive mode.'],
+    [{ mode: 'external', composedPolicy: { evaluate, validate: 'nope' } }, 'opts.composedPolicy.validate must be a function.'],
+    [{ mode: 'external', composedPolicy: { evaluate, parseCheck } }, 'opts.composedPolicy.parseCheck is only used in directive mode: use validate in external mode.']
+  ]
 
-  // graphql-js resolves every event of a subscription with the one context the
-  // subscription was started with, so a cached `prepare` would outlive a revocation.
-  let scopes
-  const context = {}
-  const info = { fieldName: 'secret', operation: { operation: 'subscription' } }
-  const directiveAST = parse('type Query { secret: String @auth(checks: [{ scope: "a" }]) }')
-    .definitions[0].fields[0].directives[0]
+  t.plan(invalid.length)
 
-  const directive = composeDirectivePolicy({ ...scopeCheckOptions, prepare: () => scopes })
-  const external = composeExternalPolicy({ evaluate: evaluateScopeCheck, prepare: () => scopes })
-
-  for (const [applyPolicy, policy] of [
-    [directive.applyPolicy, directiveAST],
-    [external.applyPolicy, { checks: [{ scope: 'a' }] }]
-  ]) {
-    scopes = ['a']
-    t.assert.strictEqual(await applyPolicy(policy, null, {}, context, info), true)
-    scopes = []
-    t.assert.strictEqual(await applyPolicy(policy, null, {}, context, info), false)
+  for (const [opts, message] of invalid) {
+    const error = await registerError(t, { schema: `${sdl}\ntype Query { field: Boolean }`, resolvers: {}, authDirective: 'auth', ...opts })
+    t.assert.deepStrictEqual(error, new MER_AUTH_ERR_INVALID_OPTS(message))
   }
 })
 
-test('composed policies - the plugin rejects a composed policy registered for another directive or mode', async (t) => {
-  const register = async opts => {
-    const app = Fastify()
-    t.after(() => app.close())
-    app.register(mercurius, { schema: 'type Query { ping: Boolean }' })
-    app.register(mercuriusAuth, opts)
-    await app.ready()
-  }
+test('composed directive sdl - names the generated types after the directive', async (t) => {
+  t.plan(6)
 
-  const directive = composeDirectivePolicy({ ...scopeCheckOptions, authDirective: 'requires' })
-  const external = composeExternalPolicy({ evaluate: evaluateScopeCheck })
+  const generated = composeDirectiveSdl()
 
-  await t.assert.rejects(register({ applyPolicy: directive.applyPolicy, authDirective: 'auth' }), {
-    message: "Invalid options: opts.authDirective must be 'requires', the directive opts.applyPolicy was composed for."
-  })
-  await t.assert.rejects(register({ applyPolicy: directive.applyPolicy, mode: 'external' }), {
-    message: 'Invalid options: opts.applyPolicy was composed for directive mode, but opts.mode is external.'
-  })
-  await t.assert.rejects(register({ applyPolicy: external.applyPolicy, authDirective: 'auth' }), {
-    message: 'Invalid options: opts.applyPolicy was composed for external mode, but opts.mode is directive.'
-  })
-  await register({ applyPolicy: directive.applyPolicy, authDirective: directive.authDirective })
-  await register({ applyPolicy: external.applyPolicy, mode: 'external' })
+  t.assert.ok(generated.includes('enum AuthRelation {'))
+  t.assert.ok(generated.includes('input AuthCheck {'))
+  t.assert.ok(generated.includes('requires: [String!]!'))
+  t.assert.ok(generated.includes('directive @auth('))
+  t.assert.ok(generated.includes('repeatable on OBJECT | FIELD_DEFINITION'))
+  t.assert.ok(composeDirectiveSdl('canAccess', 'scope: String!').includes('enum CanAccessRelation {'))
 })
