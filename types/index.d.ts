@@ -207,8 +207,8 @@ declare namespace mercuriusAuth {
   export interface ComposedDirectivePolicyOptions<TCheck=any, TParent=any, TArgs=any, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TParent, TArgs, TContext> {
     /**
      * Parse one element of the directive's `checks` list into a check. It runs when
-     * the plugin registers: throw to reject a malformed check, and the plugin refuses
-     * to register. It must be synchronous.
+     * the plugin registers: throw, or return an `Error`, to reject a malformed check,
+     * and the plugin refuses to register. It must be synchronous.
      */
     parseCheck: (node: ValueNode) => TCheck;
     validate?: never;
@@ -220,11 +220,12 @@ declare namespace mercuriusAuth {
    */
   export interface ComposedExternalPolicyOptions<TCheck=any, TParent=any, TArgs=any, TContext=MercuriusContext> extends ComposedPolicyOptions<TCheck, TParent, TArgs, TContext> {
     /**
-     * Validate one check of a policy value. It runs when the plugin registers: throw
-     * to reject a check, and the plugin refuses to register. When omitted, checks are
-     * evaluated as supplied. It must be synchronous.
+     * Validate one check of a policy value. It runs when the plugin registers: throw,
+     * or return `false` or an `Error`, to reject a check, and the plugin refuses to
+     * register. When omitted, checks are evaluated as supplied. It must be
+     * synchronous.
      */
-    validate?: (check: TCheck) => void;
+    validate?: (check: TCheck) => void | boolean | Error;
     parseCheck?: never;
   }
 

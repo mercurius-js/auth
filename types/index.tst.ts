@@ -309,6 +309,20 @@ expect(mercuriusAuth).type.not.toBeCallableWith(app, {
   composedPolicy: { evaluate: () => true, onDeny: async () => 'denied' }
 })
 
+// validate runs when the plugin registers, and must be synchronous
+expect(mercuriusAuth).type.not.toBeCallableWith(app, {
+  mode: 'external',
+  composedPolicy: { evaluate: () => true, validate: async () => {} }
+})
+
+app.register(mercuriusAuth, {
+  mode: 'external',
+  composedPolicy: {
+    evaluate: () => true,
+    validate: (check: ScopeCheck) => typeof check.scope === 'string' ? true : new Error('each check requires a scope')
+  }
+})
+
 const composedPolicy: ComposedPolicy<ScopeCheck> = {
   checks: [{ scope: 'admin' }],
   relation: 'and'

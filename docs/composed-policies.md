@@ -214,7 +214,7 @@ app.register(mercuriusAuth, {
 app.listen({ port: 3000 })
 ```
 
-The plugin reads the policy values when it registers: their checks are copied and validated then, and changing the `policy` object afterwards has no effect. A mapped value that carries no `checks` denies the field, so a policy value of another shape can never accidentally grant access. A `checks` that is not a list — a single check object, for instance — is an authoring mistake, and the plugin refuses to register. Unlike the directive, where GraphQL coerces a single value into a list of one, a policy value is plain JavaScript and is not coerced.
+The plugin reads the policy values when it registers: their checks are copied and validated then, and changing the `policy` object afterwards has no effect. A mapped value that carries no `checks` denies the field, so a policy value of another shape can never accidentally grant access. A field may map to a list of policy values, which are ANDed; an empty list would protect nothing, so the plugin refuses to register with one. A `checks` that is not a list — a single check object, for instance — is an authoring mistake, and the plugin refuses to register. Unlike the directive, where GraphQL coerces a single value into a list of one, a policy value is plain JavaScript and is not coerced.
 
 ## Relations
 
@@ -260,6 +260,10 @@ With [`filterSchema: true`](schema-filtering.md), checks also run for introspect
 
 The data a check needs about the caller is best derived once per request with [`authContext`](auth-context.md), which puts it on `context.auth` before the query executes. `evaluate` runs for every check of every protected field, so it should only read that data, not fetch it.
 
+`authContext` runs for queries and mutations, not for subscriptions: in a subscription, `context.auth` is whatever the subscription's own [`context`](https://mercurius.dev/#/docs/subscriptions) put there, and a check that relies on it denies when it is missing.
+
+The hooks are called on the `composedPolicy` object, so it can be an instance of a class whose methods use `this`.
+
 ## Nesting checks
 
 `compose` is the combinator underneath the composed policies, exported for checks that are themselves compositions. It composes plain predicates over any value, so compositions nest without a depth limit:
@@ -285,7 +289,9 @@ A composed policy distinguishes three outcomes for a request:
 | Denied | `false`, which the plugin reports as [`MER_AUTH_ERR_FAILED_POLICY_CHECK`](errors.md) naming the field. Provide `onDeny` to return your own error instead. |
 | Denied by a check that failed | The error that `evaluate` threw or returned, returned as the field's error. |
 
-A policy that cannot be read is not an outcome of a request: when `parseCheck` or `validate` throws, or a relation is not one the plugin defines, the plugin refuses to register, with `MER_AUTH_ERR_INVALID_POLICY` naming the type or field. `parseCheck` and `validate` must be synchronous: a function that returns a promise is refused the same way. When a [gateway](federation.md) replaces its schema the plugin cannot refuse to register, so a policy of the new schema that cannot be read denies its field with that error instead.
+A policy that cannot be read is not an outcome of a request: when `parseCheck` or `validate` rejects a check, or a relation is not one the plugin defines, the plugin refuses to register, with `MER_AUTH_ERR_INVALID_POLICY` naming the type or field. Either hook rejects by throwing or by returning an `Error`, and `validate` also by returning `false`. Both must be synchronous: a function that returns a promise is refused the same way.
+
+When a [gateway](federation.md) replaces its schema the plugin cannot refuse to register, so a policy of the new schema that cannot be read denies its field with `MER_AUTH_ERR_INVALID_POLICY`. The reason is logged with the application's logger, and the client is only told that the policy is invalid. For the same reason a gateway does not require its initial schema to define the directive, since a service that defines it may be down when the gateway starts: the plugin logs a warning instead.
 
 A check that throws is a check that did not pass, the way a `@fastify/auth` verifier that calls `done(err)` is: its error is reported only if the composition ends up denying, so one failing check cannot deny a field that another check grants under `OR`. A check passes only when `evaluate` returns exactly `true`: a returned `Error` fails it like a thrown one, and any other value, `'yes'` included, fails it too.
 
@@ -335,8 +341,8 @@ The composed policies are the GraphQL counterpart of [`@fastify/auth`](https://g
 Pass `composedPolicy` to the plugin instead of `applyPolicy`. The plugin builds the `applyPolicy` from it, using its own `mode` and `authDirective`.
 
 - **evaluate** `(check: any, parent: any, args: any, context: MercuriusContext, info: GraphQLResolveInfo) => boolean | Error | Promise<boolean | Error>` - judge one check of a protected field. Called once per check of the matching policy. The check passes only when it returns exactly `true`; throwing or returning an `Error` fails it as `applyPolicy` does, and that error becomes the field's error if the policy denies. Any other value, `'yes'` included, fails the check.
-- **parseCheck** `(node: ValueNode) => any` (directive mode) - parse one element of the directive's `checks` list. It runs when the plugin registers; throw to reject a malformed check. It must be synchronous.
-- **validate** `(check: any) => void` (optional, external mode) - validate one check of a policy value. It runs when the plugin registers; throw to reject it. When omitted, checks are evaluated as supplied. It must be synchronous.
+- **parseCheck** `(node: ValueNode) => any` (directive mode) - parse one element of the directive's `checks` list. It runs when the plugin registers; throw or return an `Error` to reject a malformed check. It must be synchronous.
+- **validate** `(check: any) => void | boolean | Error` (optional, external mode) - validate one check of a policy value. It runs when the plugin registers; throw, or return `false` or an `Error`, to reject it. When omitted, checks are evaluated as supplied. It must be synchronous.
 - **onDeny** `(context: MercuriusContext, info: GraphQLResolveInfo) => Error | Promise<Error>` (optional) - the error returned when the composition denies. Defaults to returning `false`, which the plugin reports as `MER_AUTH_ERR_FAILED_POLICY_CHECK`. It may be async, and must return (or resolve to) an `Error`: the field is denied with `MER_AUTH_ERR_INVALID_POLICY` if it returns anything else, since a truthy non-`Error` would otherwise be read as a grant.
 - **defaultRelation** `'and' | 'or'` (optional, default: `'or'`) - the relation applied to a policy that does not specify one, or sets it to `null`.
 - **run** `'first' | 'all'` (optional, default: `'first'`) - `'first'` evaluates the checks of a policy in order and stops at the first check that decides the outcome, `'all'` evaluates every check concurrently.

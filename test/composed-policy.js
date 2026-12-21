@@ -4,6 +4,8 @@ const { test } = require('node:test')
 const Fastify = require('fastify')
 const mercurius = require('mercurius')
 const { buildSchema } = require('graphql')
+const { mercuriusFederationPlugin } = require('@mercuriusjs/federation')
+const mercuriusGateway = require('@mercuriusjs/gateway')
 const mercuriusAuth = require('..')
 const { composeDirectiveSdl } = require('..')
 const { createComposedPolicy } = require('../lib/composed-policy')
@@ -489,6 +491,8 @@ test('composed directive policy - a policy that cannot be resolved stops the plu
     ['type Message @auth(checks: [{ scope: "" }]) { title: String } type Query { message: Message }', directiveComposedPolicy, 'Invalid auth policy on Message: each check requires a non-empty scope'],
     // A rejection that is not an Error.
     ['type Query { field: Boolean @auth(checks: [{ scope: "a" }]) }', { ...directiveComposedPolicy, parseCheck: () => { throw 'not an Error' } }, 'Invalid auth policy on Query.field: not an Error'], // eslint-disable-line no-throw-literal
+    // A parseCheck that rejects by returning an Error, as applyPolicy denies.
+    ['type Query { field: Boolean @auth(checks: [{ scope: "a" }]) }', { ...directiveComposedPolicy, parseCheck: () => new Error('returned, not thrown') }, 'Invalid auth policy on Query.field: returned, not thrown'],
     // An enum value the generated directive does not define.
     ['type Query { field: Boolean @auth(checks: [{ scope: "a" }], relation: MAYBE) }', directiveComposedPolicy, 'Invalid auth policy on Query.field: relation must be either AND or OR']
   ]
@@ -564,10 +568,11 @@ test('composed directive policy - the schema must define the directive the plugi
 })
 
 test('composed policy - a policy that cannot be resolved after a schema replacement denies its field', async (t) => {
-  t.plan(4)
+  t.plan(6)
 
   // When a gateway replaces its schema the plugin cannot refuse to register: the
-  // policies are resolved leniently, and a broken one denies its field.
+  // policies are resolved leniently, and a broken one denies its field. The reason
+  // is logged, and the client is only told the policy is invalid.
   const schema = buildSchema(`
     ${sdl}
 
@@ -581,16 +586,92 @@ test('composed policy - a policy that cannot be resolved after a schema replacem
     Query: Object.fromEntries(Object.values(schema.getQueryType().getFields()).map(field => [field.name, field.astNode.directives]))
   }
 
-  const resolved = resolvePolicy(schema, policy, { strict: false })
+  const logged = []
+  const log = { error: (details, message) => logged.push({ ...details, message }) }
+  const resolved = resolvePolicy(schema, policy, { strict: false, log })
   const context = { auth: { scopes: ['a'] } }
 
-  const broken = await applyPolicy(resolved.Query.broken[0], null, {}, context, { fieldName: 'broken' })
-  t.assert.ok(broken instanceof Error)
-  t.assert.strictEqual(broken.message, 'each check requires a non-empty scope')
+  t.assert.deepStrictEqual(logged, [
+    { policy: 'Query.broken', reason: 'each check requires a non-empty scope', message: 'mercurius-auth: invalid auth policy, the field is denied' },
+    { policy: 'Query.wrongRelation', reason: 'relation must be either AND or OR', message: 'mercurius-auth: invalid auth policy, the field is denied' }
+  ])
 
-  const wrongRelation = await applyPolicy(resolved.Query.wrongRelation[0], null, {}, context, { fieldName: 'wrongRelation' })
-  t.assert.strictEqual(wrongRelation.code, 'MER_AUTH_ERR_INVALID_POLICY')
-  t.assert.strictEqual(wrongRelation.message, 'Invalid auth policy on wrongRelation: relation must be either AND or OR')
+  for (const fieldName of ['broken', 'wrongRelation']) {
+    const result = await applyPolicy(resolved.Query[fieldName][0], null, {}, context, { fieldName })
+    t.assert.strictEqual(result.code, 'MER_AUTH_ERR_INVALID_POLICY')
+    t.assert.strictEqual(result.message, `Invalid auth policy on ${fieldName}: the policy is invalid`)
+  }
+
+  // Without a logger the field is denied all the same.
+  t.assert.ok('invalid' in resolvePolicy(schema, policy, { strict: false }).Query.broken[0])
+})
+
+test('composed directive policy - a gateway registers while the service defining the directive is down', async (t) => {
+  t.plan(2)
+
+  const service = Fastify()
+  t.after(() => service.close())
+  service.register(mercuriusFederationPlugin, {
+    schema: 'extend type Query { open: String }',
+    resolvers: { Query: { open: () => 'ok' } }
+  })
+  await service.listen({ port: 0, host: '127.0.0.1' })
+
+  const warnings = []
+  const gateway = Fastify({
+    logger: { level: 'warn', stream: { write: line => warnings.push(JSON.parse(line).msg) } }
+  })
+  t.after(() => gateway.close())
+  gateway.register(mercuriusGateway, {
+    gateway: {
+      services: [
+        { name: 'open', url: `http://127.0.0.1:${service.server.address().port}/graphql` },
+        // The service that defines the composed directive, unreachable at startup.
+        { name: 'protected', url: 'http://127.0.0.1:1/graphql', mandatory: false }
+      ]
+    }
+  })
+  gateway.register(mercuriusAuth, { authContext, authDirective: 'auth', composedPolicy: directiveComposedPolicy })
+  await gateway.ready()
+
+  t.assert.deepStrictEqual(await query(gateway, 'open'), { data: { open: 'ok' } })
+  t.assert.ok(warnings.includes("mercurius-auth: the schema must define the @auth directive with a checks argument: add composeDirectiveSdl('auth') to it."))
+})
+
+test('composed directive policy - without a logger, a missing directive that is not required is skipped', async (t) => {
+  t.plan(1)
+
+  const { resolvePolicy } = createComposedPolicy({ authDirective: 'auth', composedPolicy: directiveComposedPolicy })
+
+  t.assert.deepStrictEqual(resolvePolicy(buildSchema('type Query { open: String }'), {}, { strict: true, requireDirective: false }), {})
+})
+
+test('composed policy - the hooks are called on the composedPolicy object', async (t) => {
+  t.plan(3)
+
+  class ScopePolicy {
+    constructor (superScope) {
+      this.superScope = superScope
+    }
+
+    parseCheck (node) {
+      return parseScopeCheck(node)
+    }
+
+    evaluate (check, parent, args, context) {
+      return context.auth.scopes.includes(this.superScope) || context.auth.scopes.includes(check.scope)
+    }
+
+    onDeny (context, info) {
+      return new Error(`${info.fieldName} requires ${this.superScope}`)
+    }
+  }
+
+  const app = await buildDirectiveApp(t, undefined, { composedPolicy: new ScopePolicy('root') })
+
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'root'), { data: { everyScope: true } })
+  t.assert.deepStrictEqual(await query(app, 'everyScope', 'a,b'), { data: { everyScope: true } })
+  t.assert.deepStrictEqual((await query(app, 'everyScope', 'a')).errors[0].message, 'everyScope requires root')
 })
 
 test('composed external policy - composes AND/OR over the policy values', async (t) => {
@@ -738,7 +819,13 @@ test('composed external policy - a policy that cannot be resolved stops the plug
     [{ Query: { anyScope: { checks: [{ scope: 'a' }], relation: 'AND' } } }, {}, "Invalid auth policy on Query.anyScope: relation must be either 'and' or 'or'"],
     // A single check object, where a list is expected: plain JavaScript is not coerced.
     [{ Query: { anyScope: { checks: { scope: 'a' } } } }, {}, 'Invalid auth policy on Query.anyScope: checks must be an array'],
-    [{ Query: { __typePolicy: { checks: [{ scope: '' }] } } }, { validate }, 'Invalid auth policy on Query: each check requires a non-empty scope']
+    [{ Query: { __typePolicy: { checks: [{ scope: '' }] } } }, { validate }, 'Invalid auth policy on Query: each check requires a non-empty scope'],
+    // A validate that rejects by returning false, or an Error.
+    [{ Query: { anyScope: { checks: [{ sope: 'a' }] } } }, { validate: check => typeof check.scope === 'string' }, 'Invalid auth policy on Query.anyScope: validate rejected the check'],
+    [{ Query: { anyScope: { checks: [{ sope: 'a' }] } } }, { validate: () => new Error('each check requires a scope') }, 'Invalid auth policy on Query.anyScope: each check requires a scope'],
+    // An empty list of policies would protect nothing, on a field or on a type.
+    [{ Query: { anyScope: [] } }, {}, 'Invalid auth policy on Query.anyScope: a list of policies must not be empty'],
+    [{ Query: { __typePolicy: [] } }, {}, 'Invalid auth policy on Query: a list of policies must not be empty']
   ]
 
   t.plan(cases.length)
