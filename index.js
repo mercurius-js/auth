@@ -47,23 +47,21 @@ const plugin = fp(
     // Wrap resolvers with auth handlers
     auth.registerAuthHandlers(app.graphql.schema, authSchema, opts.outputPolicyErrors)
 
+    const filter = opts.filterSchema === true ? filterSchema(app, authSchema, options) : undefined
+
     // Add hook to regenerate the resolvers when the schema is refreshed
     if (app.graphqlGateway) {
       app.graphqlGateway.addHook('onGatewayReplaceSchema', async (instance, schema) => {
         const authSchema = policyFor(schema, false)
         auth.registerAuthHandlers(schema, authSchema, opts.outputPolicyErrors)
-        if (opts.filterSchema === true) {
-          filterSchema.updatePolicy(app, authSchema, options)
+        if (filter !== undefined) {
+          filterSchema.updatePolicy(filter, authSchema)
         }
       })
     }
 
     if (typeof opts.authContext !== 'undefined') {
       app.graphql.addHook('preExecution', auth.authContextHook.bind(auth))
-    }
-
-    if (opts.filterSchema === true) {
-      filterSchema(app, authSchema, options)
     }
   },
   {
