@@ -5,21 +5,28 @@ const Auth = require('./lib/auth')
 const { validateOpts } = require('./lib/validation')
 const filterSchema = require('./lib/filter-schema')
 const { compose } = require('./lib/compose')
-const {
-  composeDirectivePolicy,
-  composeExternalPolicy,
-  composeDirectiveSdl
-} = require('./lib/composed-policy')
+const { createComposedPolicy, composeDirectiveSdl } = require('./lib/composed-policy')
 
 const plugin = fp(
   async function (app, opts) {
     validateOpts(opts)
 
+    // With `composedPolicy`, the plugin builds the `applyPolicy` itself, from its own
+    // mode and directive, and resolves every policy once: when it registers, and
+    // whenever a gateway replaces its schema.
+    const composed = typeof opts.composedPolicy === 'undefined' ? undefined : createComposedPolicy(opts)
+    const options = composed === undefined ? opts : { ...opts, applyPolicy: composed.applyPolicy }
+
     // Start auth and register hooks
-    const auth = new Auth(opts)
+    const auth = new Auth(options)
+
+    const policyFor = (schema, strict) => {
+      const policy = auth.getPolicy(schema)
+      return composed === undefined ? policy : composed.resolvePolicy(schema, policy, { strict })
+    }
 
     // Get auth policy
-    const authSchema = auth.getPolicy(app.graphql.schema)
+    const authSchema = policyFor(app.graphql.schema, true)
 
     // Wrap resolvers with auth handlers
     auth.registerAuthHandlers(app.graphql.schema, authSchema, opts.outputPolicyErrors)
@@ -27,10 +34,10 @@ const plugin = fp(
     // Add hook to regenerate the resolvers when the schema is refreshed
     if (app.graphqlGateway) {
       app.graphqlGateway.addHook('onGatewayReplaceSchema', async (instance, schema) => {
-        const authSchema = auth.getPolicy(schema)
+        const authSchema = policyFor(schema, false)
         auth.registerAuthHandlers(schema, authSchema, opts.outputPolicyErrors)
         if (opts.filterSchema === true) {
-          filterSchema.updatePolicy(app, authSchema, opts)
+          filterSchema.updatePolicy(app, authSchema, options)
         }
       })
     }
@@ -40,7 +47,7 @@ const plugin = fp(
     }
 
     if (opts.filterSchema === true) {
-      filterSchema(app, authSchema, opts)
+      filterSchema(app, authSchema, options)
     }
   },
   {
@@ -56,6 +63,4 @@ module.exports = plugin
 module.exports.default = plugin
 module.exports.mercuriusAuth = plugin
 module.exports.compose = compose
-module.exports.composeDirectivePolicy = composeDirectivePolicy
-module.exports.composeExternalPolicy = composeExternalPolicy
 module.exports.composeDirectiveSdl = composeDirectiveSdl
