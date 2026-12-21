@@ -20,9 +20,13 @@ const plugin = fp(
     // Start auth and register hooks
     const auth = new Auth(options)
 
+    // A gateway's schema can lack the composed directive while the service defining
+    // it is down, so the plugin does not require it there.
     const policyFor = (schema, strict) => {
       const policy = auth.getPolicy(schema)
-      return composed === undefined ? policy : composed.resolvePolicy(schema, policy, { strict })
+      return composed === undefined
+        ? policy
+        : composed.resolvePolicy(schema, policy, { strict, requireDirective: strict && !app.graphqlGateway, log: app.log })
     }
 
     // Get auth policy
