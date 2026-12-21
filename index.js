@@ -6,6 +6,7 @@ const { validateOpts } = require('./lib/validation')
 const filterSchema = require('./lib/filter-schema')
 const { compose } = require('./lib/compose')
 const { createComposedPolicy, composeDirectiveSdl } = require('./lib/composed-policy')
+const { MER_AUTH_ERR_INVALID_OPTS } = require('./lib/errors')
 
 const plugin = fp(
   async function (app, opts) {
@@ -23,6 +24,17 @@ const plugin = fp(
     const policyFor = (schema, strict) => {
       const policy = auth.getPolicy(schema)
       return composed === undefined ? policy : composed.resolvePolicy(schema, policy, { strict })
+    }
+
+    // A directive the schema does not define cannot protect anything, so a misspelt
+    // `authDirective` would leave every field public. A gateway's schema can lack it
+    // while the service defining it is down, so a gateway only logs a warning.
+    if (composed === undefined && opts.mode !== 'external' && typeof app.graphql.schema.getDirective(opts.authDirective) === 'undefined') {
+      const message = `the schema must define the @${opts.authDirective} directive named by opts.authDirective.`
+      if (!app.graphqlGateway) {
+        throw new MER_AUTH_ERR_INVALID_OPTS(message)
+      }
+      app.log.warn(`mercurius-auth: ${message}`)
     }
 
     // Get auth policy
