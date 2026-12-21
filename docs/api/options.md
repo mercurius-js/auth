@@ -13,7 +13,7 @@
 
 ### `directive` (default) mode
 
-* **authDirective** `string` - the name of the directive that the Mercurius auth plugin will look for within the GraphQL schema in order to identify protected fields. For example, for directive definition `directive @auth on OBJECT | FIELD_DEFINITION`, the corresponding name would be `auth`.
+* **authDirective** `string` - the name of the directive that the Mercurius auth plugin will look for within the GraphQL schema in order to identify protected fields. For example, for directive definition `directive @auth on OBJECT | FIELD_DEFINITION`, the corresponding name would be `auth`. The schema must define the directive, or the plugin refuses to register, since a name that matches no directive would protect nothing. A gateway logs a warning instead, as the service defining the directive may be down when it starts.
 
 * **filterSchema** `boolean` - when `true`, [introspection queries](https://graphql.org/learn/introspection/) will only return the parts of the schema which are accessible based on the applied policies.
 ### `external` mode
